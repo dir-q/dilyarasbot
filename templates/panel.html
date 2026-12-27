@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="30">
+<title>Панель MK Family</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; max-width: 1080px; padding: 24px 16px 48px; font: 16px/1.5 system-ui, sans-serif; background: #f8f5f0; color: #1d2320; }
+  h1 { font-size: 26px; margin: 0; } h2 { font-size: 19px; margin: 0 0 8px; }
+  .sub { color: #575f5a; margin: 4px 0 20px; }
+  .facts { display: flex; flex-wrap: wrap; gap: 8px 32px; margin: 0 0 28px; padding: 0; list-style: none; }
+  .facts b { font-size: 22px; font-variant-numeric: tabular-nums; }
+  .lists { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 28px; margin-bottom: 32px; }
+  .lists ol { margin: 0; padding: 0; list-style: none; }
+  .lists li { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; border-bottom: 1px solid #ddd7cc; overflow-wrap: anywhere; }
+  article { background: #fff; border: 1px solid #ddd7cc; border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
+  article h3 { margin: 0; font-size: 17px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; }
+  article ul { margin: 8px 0; padding-left: 20px; } article p { margin: 4px 0; overflow-wrap: anywhere; }
+  .note { color: #9a2f13; font-weight: 600; }
+  form { margin: 0 0 20px; display: flex; gap: 8px; } input, button { font: inherit; padding: 8px 12px; border-radius: 8px; border: 1px solid #b9b4aa; } button { background: #14493b; color: #fff; }
+</style>
+</head>
+<body>
+{% macro money(v) %}{{ "{:,}".format(v).replace(",", " ") }} ₸{% endmacro %}
+<h1>Панель MK Family</h1>
+<p class="sub">Заказы, которые бот передал оператору. Обновляется каждые 30 секунд.</p>
+{% if can_login and not manager %}<form method="post"><input type="password" name="password" placeholder="Пароль менеджера" aria-label="Пароль менеджера"><button>Показать адреса</button></form>{% endif %}
+<ul class="facts"><li><b>{{ orders|length }}</b> заказов</li><li><b>{{ money(revenue) }}</b> сумма блюд</li><li><b>{{ money(average) }}</b> средний чек</li></ul>
+<div class="lists">
+{% for title, rows, empty in [("Что ищут чаще", wants, "Запросов пока нет"), ("Искали, но не нашли", missing, "Пока всё находилось"), ("Вопросы оператору", questions, "Вопросов нет")] %}
+  <section><h2>{{ title }}</h2><ol>{% for name, n in rows %}<li><span>{{ name }}</span><b>{{ n }}</b></li>{% else %}<li>{{ empty }}</li>{% endfor %}</ol></section>
+{% endfor %}
+</div>
+<h2>Заказы</h2>
+{% for o in orders %}
+<article>
+  <h3><span>№{{ o.number }}, {{ o.restaurant }}</span><span>{{ money(o.total) }}</span></h3>
+  <ul>{% for i in o["items"] %}<li>{{ i.name }}, {{ i.qty }} × {{ money(i.price) }}</li>{% endfor %}</ul>
+  <p>{{ "Доставка" if o.method == "delivery" else "Самовывоз" }} к {{ o.time }}{% if o.zone %}, {{ "город" if o.zone == "city" else "пригород" }}, курьер: {{ o.delivery }}{% endif %}. Оплата: {{ {"card": "карта", "cash": "наличные"}.get(o.payment, o.payment) }} (демо).</p>
+  <p>Адрес: {{ o.address if manager or o.method == "pickup" else "скрыт, виден менеджеру" }}</p>
+  {% if o.notes %}<p class="note">{{ o.notes }}</p>{% endif %}
+</article>
+{% else %}<p>Заказов пока нет. Оформите пробный в <a href="/">чате</a>.</p>{% endfor %}
+</body>
+</html>
