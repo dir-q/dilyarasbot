@@ -14,9 +14,12 @@ from math import ceil
 from . import ai, menu, picker, schedule, smalltalk, storage
 from .texts import T, CUISINE_KK, KIND_NAMES, WITHOUT, RESTRICTION_KK, feed_text, money, people_text, say
 from . import diet
-from .understand import RESTRICTION_WORDS, Text, parse, parse_items, protein
+from .understand import RESTRICTION_WORDS, VERB, Text, language, other_city, parse, parse_items, protein
 
 ITEM = menu.BY_ID
+# «Нас 20, юбилей»: повод и компания, а не блюдо
+OCCASION = (r"юбиле|корпоратив|праздн|вечерин|свадьб|рожден|банкет|свидан|встреч|офис|обед|ужин|перекус|пикник|семь|друз|подруг|коллег|компан|гост|дет[иея]|взросл|родител|муж|жен[аыуе]|мама|папа|сын|доч|"
+            r"девоч|мальчик|парн|девушк|мужчин|женщин|студент|туган|той\b|мереке|отбас|дос|кыз|жигит|бюджет|человек|скидк|привет|салем|спасибо|рахмет|пожалуйст|голод|вечер|утр|сегодн|завтр|кино|матч|поминк|годовщин|учеб|работ|школ")
 CHECKOUT = ("method", "branch", "address", "zone", "time", "payment", "confirm")
 MAX_QTY, MAX_PEOPLE = 50, 60
 CHANGE_RX = "врем|уакыт|адрес|мекен|оплат|толем|доставк|жеткиз|самовывоз"
@@ -95,10 +98,15 @@ class Dialog:
             text = "аллергия на " + re.sub(r"^\W*(?:на|у меня на)\s+", "", text, flags=re.I)  # ответ на вопрос «На что аллергия?»
         before, self.text = self.s["stage"], text
         plain = re.sub(diet.NO_ALLERGY.replace("е", "[её]"), " ", text, flags=re.I).strip(" ,.") if re.search(diet.NO_ALLERGY, menu.norm(text)) else text
+        city, plain = other_city(plain or text, before)
         r = parse(plain or text, before, self.lang)  # «аллергии нет, плов на двоих»: разбираем только заказ
         r["ingredient"] = None if r["objection"] else diet.question(text)
         self.food = bool(re.search(rf"{diet.EMERGENCY}|{diet.HEALTH}|{diet.NO_ALLERGY}|гарантир|безопасн", menu.norm(text)))
-        r["special"] = r["special"] or bool(r["ingredient"]) or self.food or r["allergy"]  # об аллергии отвечают только правила, не AI
+        if city:  # туда не возим: адрес и способ доставки из этого сообщения не берём
+            r["city"], r["place"], r["lang"] = city, None, language(text, self.lang)
+            for key in ("address", "zone", "area"):
+                r.pop(key, None)
+        r["special"] = r["special"] or bool(city) or bool(r["ingredient"]) or self.food or r["allergy"]  # об аллергии отвечают только правила, не AI
         nothing = not (r["intents"] or r["items"] or any(k in r for k in ("people", "budget", "spicy", "cuisine", "restaurant", "exclude", "time", "method", "zone", "address", "payment")) or r["vague"] or r["qty"] or r["list"] or r["special"] or r["diets"])
         picked = before == "options" and re.search(r"\d|перв|втор|трет|биринш|екинш|ушинш", menu.norm(text))
         if r["place"] and r["correction"] and before in CHECKOUT:
@@ -130,6 +138,25 @@ class Dialog:
         if r["qty"] and not r["qty"]["unit"] and not stage and not s["cart"]:
             r["people"] = r["qty"]["n"]  # просто «2» в начале разговора
         s["greeted"] = True
+        if r.get("city"):
+            storage.event("missing", f"доставка: {r['city']}")
+            self.add("other_city", city="" if r["city"] == "другой город" else f" ({r['city']})", suburb=", ".join(z for z in menu.DELIVERY["suburb"] if z != "пригород"))
+            if "cancel" not in intents and not self.about_order({**r, "special": False}):
+                if s["cart"] or stage:
+                    return self.ask_again()
+                self.add("ask_wish")
+                return self.stage("ask_people")
+        if "cancel" in intents and re.search(r"\bотмени\w*", menu.norm(text)) and self.in_cart([i for i in r["items"] if i["words"]]):
+            intents.discard("cancel")  # «отмени колу»: убираем одно блюдо, а не весь заказ
+            r["remove"] = True
+        if "cancel" in intents:
+            self.cancel()
+            first = False
+            if not self.about_order(r):
+                self.add("cancelled")
+                return self.stage("ask_people")
+            stage, intents = None, intents - {"cancel"}  # «отмена, хочу плов»: сразу собираем новый
+            self.add("cancel_new")
         if r["compare"]:
             return self.compare(r)
         if (r["ingredient"] or self.food or r["allergy"] or r.get("exclude") or r["kids"]) and self.food_question(r, text):
@@ -165,14 +192,6 @@ class Dialog:
         if "who" in intents and not (r["items"] or r.get("people") or r.get("budget")):
             self.add("hello")
             return self.ask_again()
-        if "cancel" in intents:
-            keep = {"lang": s["lang"], "greeted": True}
-            s.clear()
-            s.update(keep, want={}, order={}, cart=[], shown=[], stage=None)
-            self.add("cancelled")
-            if not self.about_order(r):
-                return
-            self.lines, stage, intents = [], None, intents - {"cancel"}  # «передумал, хочу плов»: сразу собираем новый
         if self.info(r):
             return
         if first and "greet" in intents:
@@ -246,7 +265,7 @@ class Dialog:
             items = [i for i in items if any(menu.dish_word(w) for w in i["words"])]
         # Прилагательные вроде «романтический» не блюда, если остальное понятно.
         if changed or r.get("cuisine") or r["vague"]:
-            items = [i for i in items if not all(self.is_adjective(w) and not menu.expand(w) for w in i["words"])]
+            items = [i for i in items if not all(self.is_adjective(w) and not menu.expand(w) and menu.stem(w) not in menu.FOREIGN for w in i["words"])]
         proteins = list(dict.fromkeys(protein(w) for i in items for w in i["words"]))
         generic = bool(proteins) and all(proteins) and not any(i["qty"] for i in items) and not (r["add"] or r["remove"] or r["replace"])
         if generic and s["want"].get("people"):  # «что-то с мясом», «он любит мясо, а я рыбу»
@@ -282,7 +301,7 @@ class Dialog:
                 and (sum(len(i["words"]) for i in items) > 1 or r["question"]):
             return self.offtopic()  # «кто президент Франции?»: это не про еду
         if items and (changed or r["vague"]) and not r["wants"] or r["vague"] and changed:
-            items = [i for i in items if any(menu.expand(w) for w in i["words"])]  # «нас 20, юбилей»: юбилей не ищем в меню
+            items = [i for i in items if i.get("named") or self.unknown_dish(i, text) or any(menu.expand(w) or menu.stem(w) in menu.FOREIGN for w in i["words"])]  # «нас 20, юбилей»: юбилей не ищем в меню
         if items:
             return self.dish_request(items)
         if "cheaper" in intents and not s["cart"] and not s["want"].get("people"):
@@ -314,6 +333,18 @@ class Dialog:
             return self.add("ask_instead")
         self.add("unclear")
         self.ask_again()
+
+    def cancel(self):
+        """«Отмена»: забываем блюда, гостей, бюджет, ограничения и адрес. Следующее сообщение это новый заказ."""
+        s = self.s
+        placed = s.get("placed")
+        if placed and not s["cart"] and not s["want"]:  # отменяют заказ, который уже ушёл оператору
+            storage.event("operator", f"гость просит отменить заказ №{placed}")
+            self.add("cancel_placed", n=placed)
+            placed = None
+        keep = {"lang": s["lang"], "greeted": True, **({"placed": placed} if placed else {})}
+        s.clear()
+        s.update(keep, want={}, order={}, cart=[], shown=[], stage=None)
 
     # --- обычный разговор ---
 
@@ -399,6 +430,16 @@ class Dialog:
         dishes = ", ".join(f"{m['title']} ({money(m['price_kzt'])})" for m in list(seen.values())[-3:])
         address = "; ".join(b["address"] for b in menu.RESTAURANTS[rest]["branches"])
         self.add("about", rest=rest, cuisine=self.cuisine(rest), address=address, hours=self.hours(rest), dishes=dishes)
+
+    @staticmethod
+    def unknown_dish(item, text):
+        """«Урамаки, нас двое»: незнакомое слово стоит отдельно в короткой фразе, значит, это просят блюдо."""
+        words = item["words"]
+        if any(menu.stem(w) in menu.FOREIGN and not menu.expand(w) for w in words):
+            return True
+        if len(menu.words(text)) > 7 or len(words) > 2 or re.search(OCCASION, " ".join(words)) or any(Dialog.is_adjective(w) for w in words):
+            return False
+        return all(len(w) > 2 for w in words) and not any(re.search(VERB, w) for w in words)
 
     @staticmethod
     def is_adjective(word):
@@ -1221,8 +1262,16 @@ class Dialog:
     @staticmethod
     def find(item, rest):
         found = menu.search(item["words"], rest)
+        head = item["words"][0] if item["words"] else ""
+        if len(item["words"]) > 1 and menu.dish_word(head) and not protein(head) and not Dialog.is_adjective(head):
+            # «плов с курицей»: «плов» должен быть в названии, а не в описании другого блюда
+            found = [m for m in found if menu.match_score(m, [menu.expand(head)]) >= 2]
+        if not found:  # гость написал название точно как в меню: «Ет береке», «Айс-ти персик-манго»
+            found = [m for m in menu.MENU if rest in (None, m["restaurant"]) and set(item["words"]) <= set(menu.words(m["name"])) and len(item["words"]) > 1]
+            found.sort(key=lambda m: (len(menu.words(m["name"])), m["price_kzt"]))
         if not found:  # «сочный бургер»: «сочный» есть в описаниях, но это не название
-            core = [w for w in item["words"] if not (Dialog.is_adjective(w) and menu.expand(w) and not set(menu.expand(w)) & menu.NAME_VOCAB)]
+            raw = menu.norm(item.get("raw") or "")  # «манты с капустой»: «капустой» это продукт, а не прилагательное
+            core = [w for w in item["words"] if re.search(rf"\b(?:с|со|из) {re.escape(w)}\b", raw) or not (Dialog.is_adjective(w) and menu.expand(w) and not set(menu.expand(w)) & menu.NAME_VOCAB)]
             found = menu.search(core, rest) if core != item["words"] else []
         return found
 
@@ -1243,6 +1292,8 @@ class Dialog:
         storage.event("missing", f"{dish} ({rest})" if rest else dish)
         if rest:
             self.add("not_here", rest=rest, dish=dish, cuisine=self.cuisine(rest))
+            if not self.find(item, None):
+                self.add("not_in_group")
         else:
             self.add("not_found", dish=dish)
 
@@ -1263,8 +1314,6 @@ class Dialog:
         if whole:
             near = whole
         else:
-            if rest:
-                self.add("not_in_group")
             for w in known:  # «пицца с ананасами» → ищем просто «пицца»
                 near = (menu.search([w], rest) if rest else []) or menu.search([w])
                 if near:
@@ -1831,6 +1880,6 @@ class Dialog:
             "time": datetime.fromisoformat(o["time"]).strftime("%d.%m %H:%M"), "payment": o["payment"], "notes": self.notes(), "people": s["want"].get("people"),
         })
         self.add("done", n=number_)
-        keep = {"lang": s["lang"], "greeted": True}
+        keep = {"lang": s["lang"], "greeted": True, "placed": number_}
         s.clear()
         s.update(keep, want={}, order={}, cart=[], shown=[], stage=None)

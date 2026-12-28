@@ -70,7 +70,10 @@ def question(text):
                 if what and ("?" in part or re.search(r"\bли\b|\bбар ма\b", part)):
                     return {"dish": None, "what": what}
             else:
-                what = products(m["what"], anything=True)  # «в плове есть киноа?»: честно скажем, что не упоминается
+                asked = "?" in part or re.search(rf"\b{HAS}\b|\bбар ма\b", part)  # «кролик в сметане» это блюдо, а не вопрос
+                what = products(m["what"], anything=True) if asked else []
+                if any(menu.stem(w) in menu.FOREIGN and not canon(w) for w in what):
+                    return None  # «есть кролик в сметане?»: просят блюдо, которого нет  # «в плове есть киноа?»: честно скажем, что не упоминается
                 names = [w for w in dish.split() if w not in STOP]
                 if what and names and all(menu.dish_word(w) for w in names) and not any(re.fullmatch(rx, w) for w in names for _, rx in RESTRICTION_WORDS if w != "меде"):
                     return {"dish": names, "what": what}

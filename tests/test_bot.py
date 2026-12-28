@@ -702,3 +702,65 @@ def test_vegetarian_list_keeps_order():
     after = talk("плов на двоих", "что есть вегетарианского?")[1]
     assert after["cart"] == before["cart"] and "мясо" not in after["want"].get("exclude", [])
     assert "мясо" in talk("что есть вегетарианского?")[1]["want"]["exclude"]
+
+
+# --- «Отмена», другие города, несуществующие блюда ---
+
+@pytest.mark.parametrize("word", ["отмена", "Отмена!", "отмна", "заново", "болдырмау", "хочу новый заказ"])
+def test_cancel_forgets_everything(word):
+    answers, state = talk("нас четверо, бюджет 20000, аллергия на орехи, доставка в Заречный", word)
+    assert not state["want"] and not state["order"] and not state["cart"] and not state.get("allergy")
+    assert "?" in answers[-1]
+    assert talk("нас четверо, бюджет 20000", word, "трое", "неострое")[1]["want"].get("budget") is None
+
+
+def test_cancel_and_new_order_in_one_message():
+    answers, state = talk("плов на двоих, бюджет 9000", "отмена, нас трое, хочу лагман")
+    assert state["want"]["people"] == 3 and "budget" not in state["want"] and "Лагман" in answers[-1]
+
+
+def test_cancel_one_dish_keeps_order():
+    state = talk("плов на двоих", "добавь колу", "отмени колу")[1]
+    assert [menu.BY_ID[i]["title"] for i, _ in state["cart"]] == ["Плов чайханский"]
+
+
+def test_cancel_after_order_is_sent():
+    done = ("плов на двоих", "да", "нет", "самовывоз", "завтра в 15:00", "картой", "да")
+    assert "уже у оператора" in last(*done, "отмена")
+    assert "уже у оператора" not in last(*done, "лагман на двоих", "отмена")
+
+
+@pytest.mark.parametrize("text", ["доставка в Алматы", "Астанаға жеткізу", "доставка в Урюпинск", "вы доставляете в Лондон?", "а в другие города доставляете?", "басқа қалаға жеткізесіздер ме?", "я из Уральска, можно заказать?"])
+def test_other_city(text):
+    answer = last(text)
+    assert ("не принимаем" in answer or "қабылдамаймыз" in answer) and "Келешек" in answer and "Заречный" in answer
+
+
+def test_other_city_keeps_order():
+    start = ("плов на двоих", "да", "нет", "доставка")
+    before, state = talk(*start)[1], talk(*start, "Астана, Кабанбай батыра 5")[1]
+    assert state["cart"] == before["cart"] and not state["order"].get("address")
+    assert talk(*start, "Астана, Кабанбай батыра 5", "Заречный, Жастар 5")[1]["order"]["address"] == "Заречный, Жастар 5"
+
+
+@pytest.mark.parametrize("text", ["доставка в Нур-Сити", "Нұр-Ситиге жеткізу", "улица Алматы 5", "Атырау балык сорпасы на двоих", "доставка в город", "доставка в офис", "үйге жеткізу", "мы приехали из Алматы, хотим плов", "Ташкентский на двоих", "доставка в воскресенье", "доставка в Жилянку"])
+def test_not_other_city(text):
+    from bot.understand import other_city
+    assert other_city(text) == (None, text)
+
+
+@pytest.mark.parametrize("dish", ["бешбармак со свининой", "бешбармак на двоих, со свининой", "плов с курицей", "манты с капустой", "пицца с крабом", "устрицы", "фалафель", "чахохбили", "виски", "кролик в сметане"])
+@pytest.mark.parametrize("form", ["хочу {}", "{}, нас трое"])
+def test_missing_dish_is_said_at_once(dish, form):
+    assert "Такого блюда у нас нет" in last(form.format(dish))
+
+
+def test_ai_cannot_drop_missing_ingredient(monkeypatch):
+    monkeypatch.setattr(ai, "enabled", lambda: True)
+    monkeypatch.setattr(ai, "understand", lambda *a: {"intent": "none", "dishes": [{"name": "бешбармак"}]})
+    assert "Такого блюда у нас нет: «бешбармак со свининой»" in last("хочу бешбармак со свининой на двоих")
+
+
+def test_real_dishes_are_never_denied():
+    for title in sorted({m["title"] for m in menu.MENU}):
+        assert "Такого блюда у нас нет" not in last(title), title

@@ -8,9 +8,11 @@
 import json
 import logging
 import os
+import re
 
 import requests
 
+from . import menu
 from .menu import RESTAURANTS
 
 INTENTS = ["none", "yes", "no", "discount", "hack", "operator", "hours", "where", "delivery_info", "restaurants", "menu", "other", "cheaper", "cancel", "booking"]
@@ -63,6 +65,20 @@ def understand(text, question=""):
         return {}
 
 
+def unknown_variant(item):
+    """Блюдо из меню с продуктом, которого в меню нет: «бешбармак со свининой», «плов с ананасом»."""
+    from .understand import canon
+    lost = [w for w in item["words"] if not menu.expand(w)]
+    named = any(menu.dish_word(w) for w in item["words"])
+    return named and any(canon(w) in menu.RESTRICTIONS or re.search(rf"\b(?:с|со|из) {re.escape(w)}\b", menu.norm(item["raw"])) for w in lost)
+
+
+def same_dish(name, item):
+    """Говорит ли модель о том же блюде, что и гость."""
+    words = [w for w in item["words"] if menu.dish_word(w)]
+    return any(set(menu.expand(a)) & set(menu.expand(b)) for a in menu.words(name) for b in words)
+
+
 def merge(result, data):
     """Дополняет разбор по правилам. Что правила уже поняли, модель не меняет."""
     def fill(key, value, ok):
@@ -84,10 +100,15 @@ def merge(result, data):
     dishes = [d for d in data.get("dishes") or [] if isinstance(d, dict) and str(d.get("name", "")).strip()]
     if dishes or result["left"]:
         from .understand import Text, parse_items
-        result["items"] = []
+        # «бешбармак со свининой»: модель может вернуть просто «бешбармак». Уточнение гостя не теряем,
+        # иначе бот предложит другое блюдо и не скажет, что такого нет.
+        own = [i for i in result["items"] if unknown_variant(i)]
+        dishes = [d for d in dishes if not any(same_dish(str(d["name"]), i) for i in own)]
+        result["items"] = own
         for d in dishes[:10]:
             for item in parse_items(Text(str(d["name"])[:80])):
                 quantity = d.get("quantity")
                 item["qty"] = quantity if isinstance(quantity, int) and quantity > 0 else item["qty"]
+                item["named"] = True  # модель считает это блюдом: если в меню его нет, бот об этом скажет
                 result["items"].append(item)
     return result
