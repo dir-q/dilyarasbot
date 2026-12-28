@@ -66,6 +66,7 @@ SYNONYMS = {
     "вод": ["вод", "бонакв", "turan", "aqua"], "су": ["вод", "бонакв"], "минералк": ["боржом", "бонакв"],
     "торт": ["торт", "медовик", "наполеон", "чизкейк"], "сладк": ["десерт"], "сладост": ["десерт", "сладост"],
     "сладеньк": ["десерт"], "татти": ["десерт"], "пирожн": ["пирожн", "десерт"],
+    "пиц": ["пицц", "пиццет"], "писс": ["пицц", "пиццет"], "кофэ": ["коф"], "плоф": ["плов"], "салад": ["салат"], "логман": ["лагман"], "ролик": ["ролл"],
     "мант": ["мант"], "сорп": ["сорп", "шурп"], "шорп": ["шорп", "шурп", "сорп"], "шурп": ["шурп", "шорп"],
     "хлеб": ["хлеб", "лепешк", "багет"], "лепеш": ["лепешк"], "бауырсак": ["баурсак"],
     "бургер": ["бургер", "burger"], "гамбургер": ["бургер", "гамбургер"], "чизбургер": ["чизбургер", "cheeseburger"],
@@ -188,7 +189,12 @@ def _prepare(item):
 
 MENU = [_prepare(m) for m in DB["menu"]]
 BY_ID = {m["id"]: m for m in MENU}
+# Блюд слева в базе нет. Если их просят, показываем то, что ближе всего.
+SIMILAR = {"хинкал": "манты", "пельмен": "манты", "вареник": "манты", "дим": "манты", "борщ": "суп", "солянк": "суп", "окрошк": "суп", "щи": "суп",
+           "буррито": "дурум", "тако": "дурум", "калифорни": "ролл", "сашими": "ролл", "нигири": "ролл", "хот": "бургер", "хотдог": "бургер", "лаваш": "дурум",
+           "оливье": "салат", "винегрет": "салат", "эклер": "торт", "тирамису": "торт", "пив": "лимонад", "вин": "лимонад"}
 NAME_VOCAB = set().union(*(m["name_stems"] | m["tag_stems"] for m in MENU))
+NAME_WORDS = {w for m in MENU for w in words(m["name"]) if len(w) > 3} | {w for n in RESTAURANTS for w in words(n)}
 TEXT_VOCAB = set().union(*(m["text_stems"] for m in MENU))
 
 # --- Поиск -----------------------------------------------------------------
@@ -207,12 +213,18 @@ def expand(word):
         if t in NAME_VOCAB or t in TEXT_VOCAB:
             return [t]
     if len(base) >= 5:  # опечатки: «бэшбармак», «маргорита»
-        return difflib.get_close_matches(base, NAME_VOCAB, n=1, cutoff=0.8)
+        return difflib.get_close_matches(base, NAME_VOCAB, n=1, cutoff=0.83)
     return []
 
 
 def _has(stems, wanted):
     return any(w in stems or (len(w) >= 5 and any(w in s for s in stems)) for w in wanted)
+
+
+def dish_word(word):
+    """Точно ли слово из названий меню: без угадывания опечаток и без слов из описаний."""
+    base = stem(norm(word))
+    return any(t in SYNONYMS or t in NAME_VOCAB for t in (norm(word), base))
 
 
 def match_score(item, terms):
@@ -236,14 +248,15 @@ def search(query_words, restaurant=None):
     terms = [expand(w) for w in query_words]
     if not terms or not all(terms):
         return []
-    found = [(match_score(m, terms), m) for m in MENU if restaurant in (None, m["restaurant"])]
+    tea = ["чай"] in terms  # «чай» это напиток, а не «сладости к чаю»
+    found = [(match_score(m, terms), m) for m in MENU if restaurant in (None, m["restaurant"]) and (not tea or m["kind"] == "drink")]
     found = [(s, m) for s, m in found if s]
     if not found:
         return []
     best = max(s for s, _ in found)
     found = [(s, m) for s, m in found if s == best]
     exact = {w for t in terms for w in t}
-    found.sort(key=lambda x: (len(x[1]["name_stems"] - exact), x[1]["price_kzt"]))
+    found.sort(key=lambda x: (sum(len(w) > 2 for w in x[1]["name_stems"] - exact) + 2 * x[1]["mismatch"], x[1]["price_kzt"]))
     return [m for _, m in found]
 
 
@@ -260,6 +273,24 @@ def conflicts(item, restrictions):
         elif not item["description"]:
             bad.append("?")
     return bad
+
+
+# Блюда, которые есть в нескольких ресторанах: по ним сравниваем цены.
+COMMON = [(("Пицца «Маргарита»", "«Маргарита» пиццасы"), r"^пицц\w* .?маргарита"), (("Пицца пепперони", "Пепперони пиццасы"), r"^пицц\w* .?пепперони"),
+          (("Чизбургер", "Чизбургер"), r"^(?:чизбургер|cheeseburger)"), (("Чикенбургер", "Чикенбургер"), r"^(?:чикен ?бургер|chickenburger)"),
+          (("Салат «Цезарь»", "«Цезарь» салаты"), r"^(?:салат )?.?цезарь.?(?: с курицей)?$"), (("Салат «Греческий»", "«Грек» салаты"), r"^(?:салат )?.?греческий"),
+          (("Чечевичный суп", "Жасымық сорпасы"), r"^(?:суп|крем суп|чечевичный суп).*(?:чечеви)|^чечевичный суп"), (("Картофель фри", "Фри картобы"), r"^картофель фри$"),
+          (("Лепёшка", "Нан"), r"лепешка"), (("Кола", "Кола"), r"^(?:кока|coca)"), (("Айран", "Айран"), r"^айран"), (("Мохито", "Мохито"), r"лимонад.*мохито"),
+          (("Плов", "Палау"), r"^плов"), (("Лагман", "Лағман"), r"^лагман"), (("Манты", "Мәнті"), r"мант[ыи]"), (("Самса", "Самса"), r"^самса"), (("Борщ", "Борщ"), r"^борщ")]
+
+
+def same_dish(rx):
+    """Самое недорогое такое блюдо в каждом ресторане, где оно есть."""
+    result = {}
+    for m in sorted(MENU, key=lambda m: m["price_kzt"]):
+        if re.search(rx, norm(m["name"])) and m["kind"] != "combo":
+            result.setdefault(m["restaurant"], m)
+    return result
 
 
 def restaurant_items(name):

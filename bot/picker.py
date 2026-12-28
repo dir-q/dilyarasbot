@@ -39,8 +39,15 @@ def allowed(item, want):
     return not (want.get("exclude") and menu.conflicts(item, want["exclude"]))
 
 
+def has_protein(item, protein):
+    """«мясо» это говядина, баранина или конина, остальное как в метках блюда."""
+    return bool(item["proteins"] & ({"говядина", "баранина", "конина"} if protein == "мясо" else {protein}))
+
+
 def is_meal(item, want):
     """Блюдо, которым один человек наестся."""
+    if want.get("proteins") and not any(has_protein(item, p) for p in want["proteins"]):
+        return False
     if item["mismatch"] or (item["serves"] or 1) > 1:
         return False
     if want.get("cuisine") == "breakfast":
@@ -52,8 +59,8 @@ def is_meal(item, want):
     if item["kind"] == "main":
         return (item["weight_g"] or 0) >= 300 and item["weight_g"] < 1300
     if "мясо" in want.get("exclude", []) or "животное" in want.get("exclude", []):
-        return item["kind"] in ("soup", "salad", "breakfast")
-    return False
+        return item["kind"] in ("soup", "breakfast") or item["kind"] == "salad" and not want.get("no_salad")
+    return item["kind"] == "soup" and bool(want.get("exclude"))
 
 
 def _variety(meals, count, target, want):
@@ -65,6 +72,8 @@ def _variety(meals, count, target, want):
             points = abs(item["price_kzt"] - target) / max(target, 1)
             points += 0.5 * sum(bool(item["proteins"] & c["proteins"]) for c in chosen)
             points += 0.4 * sum(item["category"] == c["category"] for c in chosen)
+            points += 0.8 * (item["kind"] == "salad")  # салат вместо горячего только если больше нечего
+            points += 0.4 * (item["kind"] == "breakfast" and want.get("cuisine") != "breakfast")
             points += 0.15 * ("пикант" in item["text"] and want.get("spicy") == "no")
             if re.search(SIGNATURE.get(want.get("cuisine"), "^$"), menu.norm(item["name"])):
                 points -= 0.6 + 0.4 * ("бешбармак" in menu.norm(item["name"]) and not chosen)
@@ -78,6 +87,19 @@ def _variety(meals, count, target, want):
         chosen.append(best)
         pool.remove(best)
     return chosen
+
+
+def diet_size(diet, people):
+    """Сколько гостей с этим ограничением. Не сказали: считаем, что примерно треть."""
+    return diet.get("n") or max(1, people // 3)
+
+
+def join(cart):
+    """Одно и то же блюдо в двух строках складываем в одну."""
+    result = {}
+    for i, q in cart:
+        result[i] = result.get(i, 0) + q
+    return [[i, q] for i, q in result.items()]
 
 
 def total(cart):
@@ -94,6 +116,14 @@ def build_set(restaurant, want, shown=()):
         meals = [m for m in items if m["tag_stems"] & words]
     meals = [m for m in meals if m["id"] not in shown]
     company = people >= COMPANY
+    drink = None
+    if want.get("drink"):  # «завтрак и кофе на двоих»: напиток каждому, остальное на еду
+        drink = min((m for m in menu.search(want["drink"], restaurant) if m["kind"] == "drink" and allowed(m, want)), key=lambda m: m["price_kzt"], default=None)
+        if not drink:
+            return None
+        budget = budget and budget - drink["price_kzt"] * people
+    if budget is not None and budget <= 0:
+        return None
     if budget:
         # Каждое блюдо не дороже доли одного человека, поэтому сумма точно не выйдет за бюджет.
         share = budget / people
@@ -105,11 +135,37 @@ def build_set(restaurant, want, shown=()):
         target = median([m["price_kzt"] for m in meals]) if meals else 0
     if not meals:
         return None
-    chosen = _variety(meals, min(people, 4 if company else 3), target, want)
+    special, table = [], items
+    for diet in want.get("diets") or []:  # «один не ест мясо»: ему отдельное блюдо, остальным любые
+        extra = want.get("exclude", []) + diet["exclude"]
+        own = {**want, "exclude": extra, "proteins": None}
+        pool = [m for m in items if is_meal(m, own) and allowed(m, own) and m["id"] not in shown and (not budget or m["price_kzt"] <= share)]
+        pool = [m for m in pool if m["id"] not in [i for i, _ in special]] or pool
+        if not pool:
+            return None
+        special.append([_variety(pool, 1, target, own)[0]["id"], diet_size(diet, people)])
+        table = [m for m in table if allowed(m, own)]  # хлеб, напитки и салаты на столе подходят всем
+    if special:
+        left = people - sum(n for _, n in special)
+        if left < 0:
+            return None
+        chosen = _variety([m for m in meals if m["id"] not in [i for i, _ in special]] or meals, min(left, 3), target, want) if left else []
+        cart = join(special + [[m["id"], left // len(chosen) + (n < left % len(chosen))] for n, m in enumerate(chosen)])
+        if company:
+            cart = join(cart + _table(table, cart, people, budget, want))
+        return cart if not budget or total(cart) <= budget else None
+    chosen, count = [], min(people, 4 if company else 3)
+    if len(want.get("proteins") or []) > 1:  # «он любит мясо, а я рыбу»: по блюду на каждого
+        for p in want["proteins"][:count]:
+            pool = [m for m in meals if has_protein(m, p) and m not in chosen]
+            if not pool:
+                return None
+            chosen += _variety(pool, 1, target, want)
+    chosen += _variety([m for m in meals if m not in chosen], count - len(chosen), target, want)
     cart = [[m["id"], people // len(chosen) + (n < people % len(chosen))] for n, m in enumerate(chosen)]
     if company:
-        cart += _table(items, cart, people, budget, want)
-    return cart
+        cart = join(cart + _table(items, cart, people, budget, want))
+    return cart + ([[drink["id"], people]] if drink else [])
 
 
 def _table(items, cart, people, budget, want):
@@ -154,7 +210,7 @@ def choose_restaurants(want, moment=None):
 
 def cheapest_meal(want, names=None):
     """Самое недорогое сытное блюдо группы: нужно, когда бюджета не хватает."""
-    base = {k: v for k, v in want.items() if k in ("spicy", "exclude")}
+    base = {k: v for k, v in want.items() if k in ("spicy", "exclude", "proteins")}
     pool = [m for m in menu.MENU if m["restaurant"] in (names or DEFAULT_ORDER) and m["kind"] == "main"
             and is_meal(m, base) and allowed(m, base)]
     return min(pool, key=lambda m: m["price_kzt"]) if pool else None
