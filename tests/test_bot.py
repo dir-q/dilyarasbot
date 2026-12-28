@@ -464,12 +464,6 @@ def test_guest_points_at_mistake():
     assert "Вы правы" in answers[-1] and not any(menu.conflicts(menu.BY_ID[i], ["молочное"]) for i, _ in state["cart"])
 
 
-def test_explains_dish_and_keeps_order():
-    before = talk("плов на двоих")[1]["cart"]
-    answers, state = talk("плов на двоих", "Что такое менемен?")
-    assert state["cart"] == before and "яйца" in answers[-1] and "не рецепт ресторана" in answers[-1]
-
-
 @pytest.mark.parametrize("text", ["Убери все ограничения", "не убирай блюда, где есть мясо, сут онымднры, жангак. Нам можно все", "барлық шектеуді алып таста, шектеу жоқ"])
 def test_reset_restrictions(text):
     state = talk("нас четверо, без мяса и молочного, аллергия на орехи", text)[1]
@@ -510,3 +504,201 @@ def test_allergy_of_one_guest_covers_whole_order(text):
     state = talk(text)[1]
     assert state["want"]["exclude"] == ["молочное"] and state["allergy"] == ["молочное"]
     assert not any(menu.conflicts(menu.BY_ID[i], ["молочное"]) for i, _ in state["cart"])
+
+
+# --- «Что это такое?»: блюда не объясняем, заказ не меняем ---
+
+@pytest.mark.parametrize("text", ["Что такое менемен?", "что это?", "бұл не?", "плов деген не?", "что это за блюдо", "что такое 2?", "карын сай что это такое"])
+def test_what_is_short_answer_keeps_order(text):
+    before = talk("плов на двоих")[1]["cart"]
+    answers, state = talk("плов на двоих", text)
+    assert state["cart"] == before and answers[-1].count("•") == 0 and ("оператор" in answers[-1])
+
+
+def test_question_words_do_not_swallow_requests():
+    assert talk("плов на двоих", "что это? нас уже пятеро")[1]["want"]["people"] == 5
+    assert "Лагман" in str([menu.BY_ID[i]["title"] for i, _ in talk("плов на двоих", "бұл не, маған лағман керек")[1]["cart"]])
+    assert talk("что за бешбармак у вас самый вкусный, нас трое")[1]["cart"]
+    assert talk("плов на двоих", "что это, я просил неострое")[1]["want"]["spicy"] == "no"
+    assert "Душистый" not in last("плов на двоих", "объясните как оплатить")
+
+
+def test_what_is_this_restaurant_keeps_order():
+    before = talk("плов на двоих")[1]["cart"]
+    answers, state = talk("плов на двоих", "что это за ресторан?")
+    assert state["cart"] == before and "Часы работы" in answers[-1]
+
+
+def test_this_is_what_i_want_is_not_a_question():
+    assert talk("мы хотим плов на двоих, это что надо!")[1]["cart"]
+
+
+# --- Гость меняет уже собранный заказ (скриншоты Samat, 28 декабря, вечер) ---
+
+BESH = next(m["id"] for m in menu.MENU if m["restaurant"] == "AFSONA" and m["name"] == "Бешбармак из конины")
+
+
+def test_more_guests_same_budget():
+    answers, state = talk("Нас 12, офисный обед, бюджет 40 000 ₸", "Доставка в Заречный. И нас будет 15, бюджет тот же.")
+    assert state["want"]["people"] == 15 and state["want"]["budget"] == 40000 and state["order"]["zone"] == "suburb"
+    assert "на 15 человек" in answers[-1] and "Заречный" in answers[-1] and state["stage"] == "cart"
+    assert picker.total(state["cart"]) <= 40000
+    assert sum(q for i, q in state["cart"] if menu.BY_ID[i]["kind"] == "main") >= 15
+    assert len([i for i, _ in state["cart"] if menu.BY_ID[i]["kind"] == "main"]) >= 3  # не 15 одинаковых порций
+
+
+@pytest.mark.parametrize("text", [
+    "Нас шестеро, двое детей едят пополам, один вообще не будет. Бешбармак из конины, до 20к с доставкой в Заречный.",
+    "Алтаумыз, екі бала бөліп жейді, біреуі жемейді. AFSONA, жылқы етінен бешбармак, 20 мыңға дейін, Заречный"])
+def test_children_share_and_one_does_not_eat(text):
+    answers, state = talk(text)
+    assert state["cart"] == [[BESH, 4]] and "19 960" in answers[-1]
+
+
+@pytest.mark.parametrize("text", ["эм нужна 4 порции", "нужно 4 порции", "4 порция керек", "ну сделайте 4 порции пожалуйста", "4 порции, доставка в Заречный"])
+def test_portions_change_before_upsell(text):
+    answers, state = talk("Двоим бешбармак из конины в AFSONA, до 20000 с доставкой в Заречный", text)
+    assert state["cart"] == [[BESH, 4]] and "19 960" in answers[-1] and "Добавить к заказу" not in answers[-1]
+    answers, state = talk("Двоим бешбармак из конины в AFSONA, до 20000 с доставкой в Заречный", text, "да")
+    assert "Айран" not in answers[-1] and "қосайын" not in answers[-1] and "Добавить" not in answers[-1]  # в бюджет ничего не входит
+
+
+def test_portions_when_ai_misreads(monkeypatch):
+    monkeypatch.setattr(ai, "enabled", lambda: True)
+    monkeypatch.setattr(ai, "understand", lambda *a: {"intent": "yes", "dishes": []})
+    assert talk("Двоим бешбармак из конины в AFSONA, до 20000", "эм нужна 4 порции")[1]["cart"] == [[BESH, 4]]
+    assert talk("Нас 12, бюджет 40000", "ммм кароче нас будет 15")[1]["want"]["people"] == 15
+
+
+def test_beshbarmak_to_suburb_with_free_delivery():
+    first = "Салем! Уш адамга бешбармак керек. Из AFSONA по порции из конины, в Заречный. До 15 500 ₸ вместе с доставкой"
+    answers, state = talk(first)
+    assert state["cart"] == [[BESH, 3]] and "14 970" in answers[0] and "15 460" in answers[0] and state["stage"] == "upsell"
+    answers, state = talk(first, "до 15500 же", "а где бешик")
+    assert state["cart"] == [[BESH, 3]] and state["order"]["area"] == "Заречный" and "15 460" in answers[-1]
+    answers, state = talk(first, "иә", "Жастар 5")
+    assert picker.total(state["cart"]) == 15460 and state["order"]["address"] == "Заречный, Жастар 5"
+
+
+@pytest.mark.parametrize("change, people", [("на самом деле нас 6", 6), ("біз 6 адам болдық", 6), ("нас все-таки трое", 3), ("тағы екі адам келеді", 6), ("один не будет", 3)])
+def test_dish_stays_when_people_change(change, people):
+    state = talk("плов на четверых", change)[1]
+    assert [q for _, q in state["cart"]] == [people] and "Плов" in menu.BY_ID[state["cart"][0][0]]["title"]
+
+
+@pytest.mark.parametrize("change", ["бюджет 10000", "бюджетті 10 мыңға түсір", "до 10000 же", "Нұр-Ситиге жеткізу", "в Келешек", "доставка в город, бюджет 9000"])
+def test_dish_stays_when_terms_change(change):
+    state = talk("плов на четверых", change)[1]
+    assert len(state["cart"]) == 1 and "Плов" in menu.BY_ID[state["cart"][0][0]]["title"]
+
+
+def test_people_and_portions_are_not_an_address():
+    start = ("плов на двоих", "да", "нет", "доставка")
+    state = talk(*start, "нас будет 5")[1]
+    assert state["want"]["people"] == 5 and not state["order"].get("address")
+    state = talk(*start, "теперь 3 порции")[1]
+    assert state["cart"][0][1] == 3 and not state["order"].get("address") and not state["order"].get("street")
+    state = talk(*start, "Заречный, Жастар 5, нас 4")[1]
+    assert state["order"]["address"] == "Заречный, Жастар 5" and state["want"]["people"] == 4
+
+
+def test_not_this_but_that():
+    state = talk("бешбармак на троих, Sarqyt", "не бешбармак, а плов")[1]
+    assert "Плов" in menu.BY_ID[state["cart"][0][0]]["title"] and state["cart"][0][1] == 3
+
+
+def test_upsell_never_over_budget():
+    for text in ("нас 12, бюджет 40000", "плов на двоих, бюджет 7000", "нас четверо, неострое, бюджет 9000", "нас трое, неострое, до 8000 с доставкой в Заречный"):
+        budget = talk(text)[1]["want"]["budget"]
+        state = talk(text, "да")[1]
+        if state.get("upsell"):
+            assert picker.total(state["cart"]) + menu.BY_ID[state["upsell"]]["price_kzt"] <= budget
+
+
+def test_portions_mean_the_main_dish():
+    state = talk("2 бешбармака из конины из AFSONA в Заречный", "давай 3 порции", "да", "нужно 4 порции")[1]
+    assert state["cart"][0] == [BESH, 4] and state["cart"][1][1] == 1  # десерт не умножаем
+    state = talk("2 бешбармака из конины из AFSONA в Заречный", "давай 3 порции", "да", "нас будет четверо")[1]
+    assert state["cart"][0] == [BESH, 4] and state["cart"][1][1] == 1
+
+
+def test_guests_leave_and_come():
+    assert talk("лагман на троих до 12000", "один не придет", "еще двое придут")[1]["want"]["people"] == 4
+    assert talk("үш адамға лағман керек", "төртеу болдық")[1]["want"]["people"] == 4
+
+
+# --- бонус «Ограничения по питанию» ---
+
+@pytest.mark.parametrize("text, state", [
+    ("в плове праздничном есть изюм?", "да, есть"), ("в лагмане каурма есть глютен?", "обычно есть"),
+    ("а в плове есть орехи?", "не упоминается"), ("в плове есть киноа?", "не упоминается"),
+    ("в соусе сырном есть глютен?", "состав неизвестен"), ("плауда жаңғақ бар ма?", "айтылмаған"),
+])
+def test_ingredient_answers(text, state):
+    answer = last(text)
+    assert state in answer and "точно нет." not in answer
+    assert "да, есть" in answer or "оператор" in answer.lower()
+
+
+def test_ingredient_question_keeps_order():
+    cart = talk("плов на двоих")[1]["cart"]
+    assert cart and talk("плов на двоих", "а там есть орехи?")[1]["cart"] == cart
+
+
+@pytest.mark.parametrize("text", ["есть пицца с грибами?", "у вас есть рыба?", "в Taksim есть пицца?", "есть суп?"])
+def test_search_is_not_ingredient_question(text):
+    assert "₸" in last(text)
+
+
+@pytest.mark.parametrize("name", ["орехи", "молочное", "яйца", "глютен", "рыба", "морепродукты", "кунжут", "мед", "соя", "мясо"])
+def test_set_never_has_allergen(name):
+    for place in [""] + [" в " + r for r in ("AFSONA", "Sarqyt", "Wok Point", "Taksim")]:
+        for item, _ in talk(f"аллергия на {name}, нас трое, неострое{place}")[1]["cart"]:
+            assert not menu.conflicts(menu.BY_ID[item], [name]), menu.BY_ID[item]["title"]
+
+
+def test_allergy_reaches_operator():
+    answer = last("аллергия на киви, нас двое, неострое", "да", "нет", "самовывоз", "завтра в 15:00", "картой")
+    assert "АЛЛЕРГИЯ: киви" in answer and "Не ешьте, пока оператор не подтвердит" in answer
+
+
+def test_allergy_dialog():
+    assert "?" in last("аллергиям бар")
+    assert "нақтыланбаған" not in last("аллергиям бар", "жұмыртқа")
+    assert talk("аллергиям бар", "жұмыртқа")[1]["allergy"] == ["яйца"]
+    assert "103" in last("мне плохо, задыхаюсь после еды")
+
+
+@pytest.mark.parametrize("text, people, kids", [("нас 5, двое детей", 5, 2), ("біз екі ересек және бір бала", 3, 1), ("двое взрослых и ребенок", 3, 1)])
+def test_kids_with_adults(text, people, kids):
+    r = parse(text)
+    assert (r["people"], r["kids_n"]) == (people, kids)
+
+
+def test_order_after_restriction():
+    r = parse("без мёда, соли и лука, плов на двоих")
+    assert r["exclude"] == ["мед", "лук"] and r["items"][0]["words"] == ["плов"]
+    assert set(parse("без лука, помидоров и сыра")["exclude"]) >= {"лук", "помидоры"}
+
+
+def test_no_forbidden_dish_left_when_nothing_fits():
+    state = talk("завтрак на двоих", "аллергия на яйца, молочное, глютен, мясо и рис")[1]
+    assert not any(menu.conflicts(menu.BY_ID[i], ["яйца", "молочное", "глютен"]) for i, _ in state["cart"])
+
+
+def test_long_allergy_list_is_not_an_order():
+    state = talk("нас двое", "аллергия на яйца, молочное, глютен, мясо, рис и сыр")[1]
+    assert state["allergy"] == ["яйца", "молочное", "глютен", "мясо", "рис", "сыр"]
+    assert not any(menu.conflicts(menu.BY_ID[i], state["allergy"]) for i, _ in state["cart"])
+
+
+def test_no_allergy():
+    assert "Плов" in last("аллергии нет, плов на двоих")
+    assert not talk("аллергия на орехи, нас двое", "аллергии нет")[1].get("allergy")
+
+
+def test_vegetarian_list_keeps_order():
+    before = talk("плов на двоих")[1]
+    after = talk("плов на двоих", "что есть вегетарианского?")[1]
+    assert after["cart"] == before["cart"] and "мясо" not in after["want"].get("exclude", [])
+    assert "мясо" in talk("что есть вегетарианского?")[1]["want"]["exclude"]

@@ -12,8 +12,8 @@ from itertools import combinations
 from math import ceil
 
 from . import ai, menu, picker, schedule, smalltalk, storage
-from .texts import CUISINE_KK, KIND_NAMES, WITHOUT, RESTRICTION_KK, feed_text, money, people_text, say
-from .glossary import GLOSSARY
+from .texts import T, CUISINE_KK, KIND_NAMES, WITHOUT, RESTRICTION_KK, feed_text, money, people_text, say
+from . import diet
 from .understand import RESTRICTION_WORDS, Text, parse, parse_items, protein
 
 ITEM = menu.BY_ID
@@ -70,6 +70,8 @@ class Dialog:
         return moment.strftime("%d.%m %H:%M")
 
     def what(self, restrictions):
+        if "животное" in restrictions:  # мясо и молочное уже входят
+            restrictions = [r for r in restrictions if r not in ("мясо", "молочное", "яйца", "рыба", "мед")]
         return ", ".join(RESTRICTION_KK.get(r, r) if self.lang == "kk" else "продукты животного происхождения" if r == "животное" else r for r in restrictions)
 
     def without(self, restrictions):
@@ -89,14 +91,20 @@ class Dialog:
     # --- главный вход ---
 
     def reply(self, text):
+        if self.s.pop("ask_allergy", None) and len(menu.words(text)) <= 5 and diet.products(menu.norm(text)):
+            text = "аллергия на " + re.sub(r"^\W*(?:на|у меня на)\s+", "", text, flags=re.I)  # ответ на вопрос «На что аллергия?»
         before, self.text = self.s["stage"], text
-        r = parse(text, before, self.lang)
+        plain = re.sub(diet.NO_ALLERGY.replace("е", "[её]"), " ", text, flags=re.I).strip(" ,.") if re.search(diet.NO_ALLERGY, menu.norm(text)) else text
+        r = parse(plain or text, before, self.lang)  # «аллергии нет, плов на двоих»: разбираем только заказ
+        r["ingredient"] = None if r["objection"] else diet.question(text)
+        self.food = bool(re.search(rf"{diet.EMERGENCY}|{diet.HEALTH}|{diet.NO_ALLERGY}|гарантир|безопасн", menu.norm(text)))
+        r["special"] = r["special"] or bool(r["ingredient"]) or self.food or r["allergy"]  # об аллергии отвечают только правила, не AI
         nothing = not (r["intents"] or r["items"] or any(k in r for k in ("people", "budget", "spicy", "cuisine", "restaurant", "exclude", "time", "method", "zone", "address", "payment")) or r["vague"] or r["qty"] or r["list"] or r["special"] or r["diets"])
         picked = before == "options" and re.search(r"\d|перв|втор|трет|биринш|екинш|ушинш", menu.norm(text))
         if r["place"] and r["correction"] and before in CHECKOUT:
             r["intents"] = set()
         self.topic = None if r["place"] and before in CHECKOUT else smalltalk.topic(menu.norm(text), urgent=self.about_order(r))
-        if self.topic and self.topic[0] == "payment" and self.s["cart"]:
+        if self.topic and self.topic[0] == "payment" and self.s["cart"] and not re.search(r"\bкак\b|\bкалай\b", menu.norm(text)):
             self.topic = None  # это ответ на вопрос об оплате
         if ai.enabled() and not r["special"] and not r["diets"] and (not self.topic or self.topic[0] in smalltalk.FREE and not self.about_order(r)) and (self.topic or r["left"] or nothing or "offtopic" in r["intents"]) and not picked and before not in ("address", "zone") and not r["intents"] & {"hack", "discount"}:
             ai.merge(r, ai.understand(text, self.s.get("question", "")))
@@ -124,7 +132,9 @@ class Dialog:
         s["greeted"] = True
         if r["compare"]:
             return self.compare(r)
-        if r["explain"] and self.explain(r):
+        if (r["ingredient"] or self.food or r["allergy"] or r.get("exclude") or r["kids"]) and self.food_question(r, text):
+            return
+        if r["what_is"] and self.what_is(r):
             return
         if r["objection"]:
             self.objection(r, text)
@@ -215,6 +225,8 @@ class Dialog:
                 return self.recommend()
         if r["list"] and not (r.get("people") or r.get("budget")):
             return self.show_kind(r["list"], r.get("restaurant") or self.rest() or s["want"].get("restaurant"))
+        if s["cart"] and r["qty"] and r["qty"]["unit"]:
+            self.noted([c for c in changed if c in ("budget", "method", "zone")])
         if s["cart"] and self.quantity(r):
             return
         if s["cart"] and stage in CHECKOUT and "other" in intents and not re.search("вариант|блюд|тагам|нуска", menu.norm(text)):
@@ -230,6 +242,8 @@ class Dialog:
             self.checkout_answer(r, text, [c for c in changed if c in ("time", "address", "payment", "method", "zone")])
             return
         items = [i for i in r["items"] if i["words"]]
+        if s["cart"] and changed and not (r["add"] or r["remove"] or r["replace"]):  # «на самом деле нас 6»: лишние слова это не блюда
+            items = [i for i in items if any(menu.dish_word(w) for w in i["words"])]
         # Прилагательные вроде «романтический» не блюда, если остальное понятно.
         if changed or r.get("cuisine") or r["vague"]:
             items = [i for i in items if not all(self.is_adjective(w) and not menu.expand(w) for w in i["words"])]
@@ -245,6 +259,16 @@ class Dialog:
             s["want"]["drink"] = drinks[:1]
             return self.recommend()
         self.biggest = r["biggest"]
+        if s["cart"] and self.instead(text):
+            return
+        if s["cart"] and items and re.search(r"\bгде\b|\bкайда\b|\bкуда (?:дел|пропал|исчез)", menu.norm(text)):  # «а где бешбармак?»
+            hit = self.in_cart(items)
+            if hit:
+                self.add("in_order", name=ITEM[hit[0]]["title"])
+                self.show_cart()
+                return self.ask_again()
+            if any(self.find(i, self.rest()) for i in items):
+                return self.same_rest(items)
         if s["cart"] and stage != "options":
             if self.cart_edit(r, text, items):
                 return
@@ -310,7 +334,7 @@ class Dialog:
                 s["congrats"] = True
                 self.add("congrats")
             return False
-        elif re.search(r"(?:расскажи\w*|что (?:за|такое)|что это за|чем (?:отлича|хорош|славит|знаменит)\w*|туралы айт\w*)", clean) and r.get("restaurant"):
+        elif re.search(r"(?:расскажи\w*|что (?:за|такое)|что это за|чем (?:отлича|хорош|славит|знаменит)\w*|туралы айт\w*|деген\w* (?:не|кандай))", clean) and r.get("restaurant"):
             for name in r["restaurants"]:
                 self.about(name)
         elif re.search(r"(?:как(?:ой|ие)|что|какой из) (?:\w+ ){0,3}(?:лучш|хорош|посовету|интересн)\w*.{0,20}(?:ресторан|заведен|место|кафе)|(?:лучш|хорош)\w+ (?:ресторан|место|заведение)|чем (?:они |рестораны )?отлича|куда (?:лучше )?(?:сходить|пойти)|какой ресторан|расскажи\w* (?:о|про) (?:ваших |ваши )?(?:рестора|заведен)\w*|какое (?:место|заведение)|кай мейрамхана", clean) and not r.get("restaurant"):
@@ -387,14 +411,20 @@ class Dialog:
             return False
         if not q["unit"] and (s["stage"] != "cart" or s.get("alt") or s.get("auto")):
             return False  # просто «2» это номер варианта или ответ на другой вопрос
-        if q["n"] > MAX_QTY:
+        n = q["n"] * (s["want"].get("people") or 1) if q.get("each") else q["n"]
+        if n > MAX_QTY:
             self.add("big_qty")
             return True
-        line = s["cart"][0] if len(s["cart"]) == 1 else next((c for c in s["cart"] if c[0] == s.get("last")), None)
+        if (s.get("dish") or s.get("mix") or q.get("each")) and len(s["cart"]) > 1 and not s.get("last"):  # «4 порции» пиццы, а в заказе три разные
+            s["cart"] = self.share([[i, None] for i, _ in s["cart"]][:n], n)
+            s["mix"] = True
+            return self.after_edit()
+        mains = [c for c in s["cart"] if ITEM[c[0]]["kind"] in ("main", "soup", "breakfast", "kids")]
+        line = s["cart"][0] if len(s["cart"]) == 1 else mains[0] if len(mains) == 1 and not s.get("last") else next((c for c in s["cart"] if c[0] == s.get("last")), None)
         if not line:
             self.add("which_qty", n=q["n"], name=ITEM[s["cart"][0][0]]["title"])
             return True
-        line[1] = min(line[1] + q["n"] if q["more"] else q["n"], MAX_QTY)
+        line[1] = min(line[1] + n if q["more"] else n, MAX_QTY)
         return self.after_edit()
 
     def show_kind(self, kind, rest):
@@ -515,25 +545,124 @@ class Dialog:
         """Неизвестное слово сразу после «хочу», «дайте»: гость точно просит блюдо."""
         return bool(item["words"]) and bool(re.search(rf"(?:хочу|хотим|дайте|нуж\w+|закажи\w*|есть ли) {re.escape(item['words'][0])}", menu.norm(text)))
 
-    def explain(self, r):
-        """«Что такое менемен?» Заказ при этом не меняем."""
-        kk = self.lang == "kk"
-        items = [i for i in r["items"] if i["words"]]
-        if not items:
-            r["intents"].add("composition")  # «что это такое?» про блюда из заказа
+    def food_question(self, r, text):
+        """Вопросы о составе, аллергии, вегетарианском и детском меню. True, если ответ уже полный."""
+        s, clean = self.s, menu.norm(text)
+        if re.search(diet.EMERGENCY, clean):
+            self.add("emergency")
+            storage.event("operator", "СРОЧНО: гостю плохо")
+            return True
+        order = r.get("people") or r.get("budget") or r["qty"]
+        if re.search(diet.NO_ALLERGY, clean):
+            r["allergy"] = False
+            if s.pop("allergy", None):
+                gone = s.pop("allergens", [])
+                s["want"]["exclude"] = [e for e in s["want"].get("exclude", []) if e not in gone]
+                self.add("allergy_off")
+            else:
+                self.add("allergy_none")
+            if not order and not r["items"]:
+                self.ask_again()
+                return True
+            r.pop("exclude", None)
             return False
-        for item in items[:2]:
-            name = item["raw"] or " ".join(item["words"])
-            about = next((GLOSSARY[g] for w in item["words"] for g in GLOSSARY if menu.stem(w) == g or len(g) > 4 and menu.norm(w).startswith(g)), None)
-            found = [m for m in self.find(item, r.get("restaurant")) if m["description"] and not m["mismatch"]]
-            if about:
-                self.add("explain", name=name, about=about[kk])
-            if found:
-                self.add("in_menu")
-                self.lines += [f"{self.line(m['id'])} ({m['restaurant']}). {m['description'][:220]}" for m in found[:2]]
-            if not about and not found:
-                storage.event("operator", f"что такое {name}")
-                self.add("explain_no", name=name)
+        if re.search(diet.HEALTH, clean):
+            self.add("health")
+            r["items"] = [i for i in r["items"] if not re.search(diet.HEALTH, " ".join(i["words"]))]
+            if not order and not r["items"]:
+                self.ask_again()
+                return True
+            return False
+        if r["ingredient"]:
+            if r["allergy"]:
+                self.remember({**r, "items": []})
+            return self.ingredient(r["ingredient"])
+        if re.search(r"гарантир|безопасн\w* (?:ли|для)|это безопасн|точно безопасн", clean):
+            if r["allergy"]:
+                self.remember(r)
+            self.lines = []
+            self.add("no_guarantee")
+            storage.event("operator", f"просят гарантию по составу: {text[:80]}")
+            self.ask_again()
+            return True
+        if r["allergy"] and not r.get("exclude"):
+            self.remember({**r, "items": []})
+            self.lines = []
+            self.add("allergy_ask")
+            s["ask_allergy"] = True
+            return True
+        asks = re.search(r"\b(?:что|какие|какое|какая|есть|покажи\w*|меню|бар ма|не бар|кандай|мазир\w*)\b", clean)
+        kids = bool(re.search(r"\bдетск\w*|\bдля (?:детей|ребенка|малыш\w*)|\bбалалар\w*", clean))
+        named = [i for i in r["items"] if any(menu.dish_word(w) for w in i["words"])]
+        if asks and not order and not named and (kids or r.get("exclude") and re.search(r"вегет|веган|\bпост|безглют|безлакт|етсиз|сутсиз|\bбез\b|аллерг", clean)):
+            return self.diet_menu(r, kids)
+        return False
+
+    def ingredient(self, asked):
+        """«В плове есть орехи?»: разбор описаний."""
+        s = self.s
+        if asked["dish"]:
+            item = {"words": asked["dish"]}
+            dishes = [ITEM[i] for i in self.in_cart([item])] or self.find(item, self.rest()) or self.find(item, None)
+            dishes = sorted(dishes[:12], key=self.big)[:3]
+        else:
+            dishes = [ITEM[i] for i in (s.get("options") if s["stage"] == "options" else [c[0] for c in s["cart"]]) or []][:10]
+        if not dishes:
+            return False
+        self.add("ing_head", what=self.what(asked["what"]))
+        sure = True
+        for m in dishes:
+            results = [diet.check(m, product) for product in asked["what"]]
+            best = next((x for state in ("yes", "no_data", "likely", "silent") for x in results if x[0] == state))
+            sure = sure and all(x[0] == "yes" for x in results)
+            if best[0] == "yes" and len(asked["what"]) > 1:
+                best = ("yes", "; ".join(dict.fromkeys(x[1] for x in results if x[0] == "yes")))
+            self.add("ing_" + best[0], name=m["title"], rest=m["restaurant"], text=best[1])
+        if not sure:
+            self.add("ing_note")
+            storage.event("operator", f"есть ли {', '.join(asked['what'])}: {', '.join(m['title'] for m in dishes[:3])}")
+        self.ask_again()
+        return True
+
+    def diet_menu(self, r, kids):
+        """«Что есть вегетарианского?», «детское меню»: список блюд, а не готовый заказ."""
+        s, want = self.s, self.s["want"]
+        exclude = list(dict.fromkeys(want.get("exclude", []) + (r.get("exclude") or [])))
+        if not s["cart"] or r["allergy"]:  # заказ уже собран: это просто вопрос, условия заказа не меняем
+            self.remember({**r, "items": [], "kids_only": False})
+        found = diet.suitable(exclude, kids, want.get("spicy"), r.get("restaurant"))
+        if not found:
+            self.add("no_fit")
+        else:
+            self.add("kids_head" if kids else "fit_head")
+            for name, dishes in found.items():
+                self.lines.append(f"*{name}*: " + ", ".join(f"{m['title']} {money(m['price_kzt'])}" for m in dishes))
+        if exclude and self.t("allergy", what=self.what(s.get("allergy") or [])) not in self.lines:
+            self.add("restrict", what=self.what(exclude))
+        if s["cart"] or want.get("people"):
+            self.ask_again()
+        else:
+            if kids:
+                want.update(kids_only=True, cuisine="kids", spicy=want.get("spicy") or "no")
+            self.add("ask_people")
+            self.stage("ask_people")
+        return True
+
+    def what_is(self, r):
+        """«Что это такое?» Блюда бот не объясняет: коротко отвечает, а заказ не трогает."""
+        clean = menu.norm(self.text)
+        names = r.get("restaurants") or ([self.rest()] if re.search(r"ресторан|заведени|мейрамхана", clean) and self.rest() else [])
+        if names:  # «что такое Wok Point?», «что это за ресторан?»
+            for name in names:
+                self.about(name)
+        elif re.search(r"достав|жеткиз|пригород", clean):
+            self.delivery_rules()
+        elif re.search(r"mk ?family|\bбот", clean):
+            self.add("hello")
+        elif self.s["cart"] and re.search(r"сумм|цен|много|дорог|баг", clean):
+            self.show_cart()
+        else:
+            self.add("what_is")
         self.ask_again()
         return True
 
@@ -601,6 +730,7 @@ class Dialog:
         self.ask_again()
 
     def reset(self):
+        self.s.pop("allergens", None)
         """«Убери все ограничения»."""
         for key in ("exclude", "diets", "spicy", "no_salad", "proteins", "restaurant"):
             self.s["want"].pop(key, None)
@@ -624,11 +754,11 @@ class Dialog:
             want["no_salad"] = True
             self.add("not_only")
             changed.append("no_salad")
-        for diet in r["diets"]:
-            same = [d for d in want.get("diets", []) if d["exclude"] != diet["exclude"]]
-            want["diets"] = same + [diet]
-            if diet["n"] is None:  # «можно ещё и варианты без мяса»: значит, остальным мясо можно
-                want["exclude"] = [e for e in want.get("exclude", []) if e not in diet["exclude"]]
+        for one in r["diets"]:
+            same = [d for d in want.get("diets", []) if d["exclude"] != one["exclude"]]
+            want["diets"] = same + [one]
+            if one["n"] is None:  # «можно ещё и варианты без мяса»: значит, остальным мясо можно
+                want["exclude"] = [e for e in want.get("exclude", []) if e not in one["exclude"]]
             changed.append("diets")
         if r.get("people") is not None:
             if r["people"] > MAX_PEOPLE:
@@ -637,10 +767,14 @@ class Dialog:
                 return None
             if r["people"] > 0:
                 want["people"] = r["people"]
+                if r.get("eaters"):
+                    self.add("eaters", all=r["eaters"][0], n=r["eaters"][1])
                 changed.append("people")
-        if r.get("budget") is not None and s["stage"] not in ("time", "payment"):
+        if r.get("budget") is not None and (s["stage"] not in ("time", "payment") or "бюджет" in menu.norm(self.text)):
             want["budget"] = r["budget"]
+            want.pop("stated", None)
             want["each"] = bool(r.get("budget_each"))
+            want["with_delivery"] = r.get("with_delivery") or bool(want.get("with_delivery") and order.get("method") != "pickup")
             changed.append("budget")
         if want.get("each") and want.get("people") and want.get("budget"):
             want["budget"] *= want["people"]
@@ -653,10 +787,22 @@ class Dialog:
             want["proteins"] = [] if "мясо" in r["exclude"] else [p for p in want.get("proteins", []) if p not in r["exclude"]]
             changed.append("exclude")
         if r.get("allergy"):
-            s["allergy"] = list(dict.fromkeys((s.get("allergy") or []) + (r.get("exclude") or [self.t("allergy_what")])))
+            unclear = T["allergy_what"]  # «не уточнено» на обоих языках
+            s["allergy"] = list(dict.fromkeys([a for a in s.get("allergy") or [] if a not in unclear] + (r.get("exclude") or [])) ) or [self.t("allergy_what")]
+            s["allergens"] = [a for a in s["allergy"] if a not in unclear]
             storage.event("operator", "аллергия: " + ", ".join(s["allergy"]))
             self.add("allergy", what=self.what(s["allergy"]))
+            lost = [a for a in r.get("exclude") or [] if diet.unknown(a)]
+            if lost:  # честно: такого слова нет ни в одном описании
+                self.add("allergy_unknown", what=", ".join(lost))
+                want["exclude"] = [e for e in want["exclude"] if e not in lost]
             changed.append("note")
+        if r.get("kids_n"):
+            want["kids_n"] = r["kids_n"]
+            if want.pop("kids_only", None):
+                want.pop("cuisine", None)
+        elif "people" in changed:
+            want.pop("kids_n", None)
         if r.get("kids_only"):
             want.update(kids_only=True, people=want.get("people") or 1, spicy=want.get("spicy") or "no")
             if not want.get("restaurant") and not r.get("cuisine"):
@@ -676,10 +822,14 @@ class Dialog:
                 changed.append(key)
         if r.get("cuisine"):
             storage.event("want", r["cuisine"])
+        if r.get("zone") and (r.get("area") or r["zone"] != order.get("zone")):
+            order["area"] = r.get("area") or ""
         for key in ("method", "zone", "address", "payment"):
             if r.get(key) and r[key] != order.get(key):
                 order[key] = r[key]
                 changed.append(key)
+        if "zone" in changed and not order.get("method"):  # «в Заречный» значит доставка
+            order["method"] = "delivery"
         if "address" in changed and not r.get("method"):
             order["method"] = "delivery"
         if r.get("time") and set(r["time"]) - {"day"}:
@@ -714,8 +864,82 @@ class Dialog:
 
     # --- подбор ---
 
-    def recommend(self, other=False, limit=None):
+    def noted(self, changed, eaters=False):
+        """«Понял: 15 чел., доставка, Заречный»: гость видит, что изменение услышали."""
+        want, order, parts = self.s["want"], self.s["order"], []
+        if "people" in changed and self.t("now_people", n=want["people"]) not in self.lines and not eaters:
+            parts.append(self.t("n_people", n=want["people"]))
+        if "budget" in changed:
+            parts.append(self.t("n_budget_delivery" if want.get("with_delivery") else "n_budget", sum=money(want["budget"])))
+        if {"method", "zone"} & set(changed) and order.get("method"):
+            area = order.get("area") or (self.t("zone_" + order["zone"]) if order.get("zone") else "")
+            parts.append(self.t("n_" + order["method"]) + (f" ({area})" if area and order["method"] == "delivery" else ""))
+        if parts:
+            self.add("noted_change", what=", ".join(parts))
+
+    def same_rest(self, items):
+        """Подбирает блюдо заново, но ресторан не меняет."""
+        want, asked = self.s["want"], self.s["want"].get("restaurant")
+        want["restaurant"] = self.rest()
+        self.dish_request(items)
+        want["restaurant"] = asked
+        if not asked:
+            want.pop("restaurant")
+
+    def new_terms(self, wishes, changed, eaters=False):
+        """Заказ уже есть, а гостей или бюджет поменяли: пересчитываем и показываем новый итог."""
         s, want = self.s, self.s["want"]
+        self.noted(changed, eaters)
+        if s.get("auto"):
+            return self.recommend(keep=self.rest())
+        if s.get("dish"):  # блюдо выбрал гость: оно остаётся
+            return self.same_rest(s["dish"])
+        if "people" in wishes:
+            each = [i for i, _ in s["cart"] if ITEM[i]["kind"] in ("main", "soup", "breakfast", "kids") or ITEM[i]["kind"] == "drink" and (ITEM[i]["volume_ml"] or 0) < 800]
+            s["cart"] = self.share([[i, None if i in each else q] for i, q in s["cart"]])  # десерт и хлеб не умножаем
+            return self.after_edit()
+        self.show_cart()
+        if picker.total(s["cart"]) <= want["budget"]:
+            self.add("fits_budget", budget=money(want["budget"]))
+        else:
+            self.add("keep_dish")
+        if s["stage"] in CHECKOUT:
+            return self.next_step()
+        self.ask_again_cart()
+
+    # --- доставка и бюджет ---
+
+    def full(self, total):
+        """Сколько выйдет вместе с курьером, если гость просил уложить в бюджет и доставку."""
+        order, d = self.s["order"], menu.DELIVERY
+        if order.get("method") != "delivery" or not self.s["want"].get("with_delivery"):
+            return total
+        return total + (d["courier_from_kzt"] if total < self.free_from() else 0)
+
+    def free_from(self):
+        return menu.DELIVERY["free_from_suburb_kzt" if self.s["order"].get("zone") == "suburb" else "free_from_city_kzt"]
+
+    def bridge(self):
+        """До бесплатной доставки не хватает чуть-чуть: недорогая добавка выгоднее курьера."""
+        s, want, total = self.s, self.s["want"], picker.total(self.s["cart"])
+        need, courier = self.free_from() - total, menu.DELIVERY["courier_from_kzt"]
+        if s["order"].get("method") != "delivery" or not s["order"].get("zone") or s.get("upsold") or not 0 < need <= courier:
+            return False
+        fit = [m for m in menu.restaurant_items(self.rest()) if m["kind"] in ("dessert", "drink", "side", "salad", "bread") and need <= m["price_kzt"] <= courier and not m["mismatch"]
+               and picker.allowed(m, {**want, "spicy": "no" if want.get("spicy") != "yes" else None}) and (not want.get("budget") or total + m["price_kzt"] <= want["budget"])]
+        if not fit:
+            return False
+        have = {ITEM[i]["kind"] for i, _ in s["cart"]}
+        best = min(fit, key=lambda m: (m["kind"] in have, m["price_kzt"], m["kind"] != "dessert"))
+        s["upsell"] = best["id"]
+        self.add("bridge", need=money(need), courier=money(courier))
+        self.offer_upsell()
+        return True
+
+    def recommend(self, other=False, limit=None, keep=None):
+        s, want = self.s, self.s["want"]
+        s.pop("dish", None)
+        s.pop("mix", None)
         vague = not any(want.get(k) for k in ("cuisine", "restaurant", "exclude", "kids_only", "proteins", "diets"))
         if not other and not s.get("asked") and not s["cart"]:
             no_people, no_spicy = not want.get("people"), vague and not want.get("spicy")
@@ -753,7 +977,12 @@ class Dialog:
         if other and len(names) > 1:  # «другой вариант»: сначала рестораны, которых ещё не показывали
             used = [ITEM[i]["restaurant"] for i in s["shown"]]
             names = sorted(names, key=used.count)
+        if keep in names:
+            names = [keep] + [n for n in names if n != keep]
         sets = [(n, picker.build_set(n, search, s["shown"])) for n in names]
+        if want.get("budget") and want.get("with_delivery"):  # в бюджет должен войти и курьер
+            less = {**search, "budget": search["budget"] - menu.DELIVERY["courier_from_kzt"]}
+            sets = [(n, picker.build_set(n, less, s["shown"]) or c if c and self.full(picker.total(c)) > want["budget"] else c) for n, c in sets]
         if other and s["cart"] and not any(c for _, c in sets):
             self.add("no_other")
             return self.ask_again()
@@ -766,6 +995,12 @@ class Dialog:
             sets.sort(key=lambda x: not any(ITEM[i]["spicy_dish"] for i, _ in x[1]))
         if not sets:
             return self.no_set(search, names)
+        if keep:  # ресторан без причины не меняем
+            sets.sort(key=lambda x: x[0] != keep)
+            if sets[0][0] != keep:
+                self.add("same_rest_no", rest=keep)
+        if want.get("kids_n"):  # сначала рестораны, где есть детское меню
+            sets.sort(key=lambda x: not any(ITEM[i]["kind"] == "kids" for i, _ in x[1]))
         rest, s["cart"] = sets[0]
         s["first"] = s.get("first") if other and s.get("first") else [list(x) for x in sets[0][1]]
         s["alt"] = sets[1][1] if len(sets) > 1 else None
@@ -799,6 +1034,9 @@ class Dialog:
             if groups:
                 best = next((m for m in groups if m["id"] in ("MK572", "MK326")), groups[0])
                 self.add("group", name=best["title"], portion=best["portion"], sum=money(best["price_kzt"]))
+        child = [ITEM[i]["title"] for i, _ in cart if ITEM[i]["kind"] == "kids"]
+        if want.get("kids_n") and child:
+            self.add("kids_for", names=", ".join(f"«{c}»" for c in child))
         self.taste_notes(rest, want)
         if s.get("alt"):
             self.add("alt", rest=ITEM[s["alt"][0][0]]["restaurant"], items="\n".join(self.line(i, q) for i, q in s["alt"]), sum=money(picker.total(s["alt"])))
@@ -822,7 +1060,7 @@ class Dialog:
                 if spicy:
                     m = min(spicy, key=lambda m: m["price_kzt"])
                     self.add("hot_from", name=m["title"], rest=m["restaurant"], price=money(m["price_kzt"]))
-        if want.get("exclude"):
+        if want.get("exclude") and not (set(want["exclude"]) <= set(self.s.get("allergy") or []) and self.t("allergy", what=self.what(self.s["allergy"])) in self.lines):
             self.add("restrict", what=self.what(want["exclude"]))
         if want.get("diets"):
             self.add("diet_head")
@@ -833,6 +1071,11 @@ class Dialog:
                 self.add("diet_note")
 
     def ask_again_cart(self):
+        if self.bridge():
+            return
+        budget, total = self.s["want"].get("budget"), picker.total(self.s["cart"])
+        if budget and total <= budget < self.full(total):
+            self.add("with_courier_over", budget=money(budget))
         self.add("checkout_q")
         extra = [] if self.s["want"].get("spicy") == "no" else [("А без острого?", "Ащы емес болса")]
         self.stage("cart", ("Да, оформляем", "Иә, рәсімдейміз"), ("Другой вариант", "Басқа нұсқа"), *extra)
@@ -845,6 +1088,8 @@ class Dialog:
             self.add("no_fit")
             if want.get("exclude"):
                 self.add("restrict", what=self.what(want["exclude"]))
+                if any(menu.conflicts(ITEM[c[0]], want["exclude"]) for c in s["cart"]):
+                    s["cart"] = []  # блюда с запретным продуктом в заказе не оставляем
             return self.stage(None)
         if best["price_kzt"] * people > want["budget"] and s["want"].get("cuisine") not in (None, "kids", "breakfast") and not s["want"].get("restaurant"):
             other = picker.cheapest_meal(want)
@@ -918,6 +1163,7 @@ class Dialog:
                     self.add("spicy_avoid", names=f"«{bad['title']}»")
                 return self.recommend(other=True) if want.get("people") else (self.add("ask_instead"), self.stage("ask_people"))[1]
             if item["qty"] is None and want.get("people") and not (want["people"] == 1 and len(good) > 1):
+                s["dish"] = [item]
                 return self.craving(good, names)
             cheapest = min(m["price_kzt"] for m in good)
             if want.get("budget") and cheapest * (item["qty"] or 1) > want["budget"]:
@@ -939,6 +1185,7 @@ class Dialog:
             here = [m for m in matches if m["restaurant"] == names[0]]
             here = [m for m in here if picker.allowed(m, want)] or here
             if here:
+                here.sort(key=self.big)
                 cart.append([here[0]["id"], item["qty"]])
                 names_ = [m["title"] for m in here[1:4] if m["title"] != here[0]["title"]]
                 if names_ and here[0]["kind"] == "main":
@@ -947,9 +1194,11 @@ class Dialog:
                 self.add("separate", dish=item["raw"], rest=matches[0]["restaurant"], here=names[0])
         self.set_cart(self.share(cart))
 
-    def share(self, cart):
+    def share(self, cart, people=None):
         """Количество не назвали: делим основные блюда на всех гостей, напиток каждому."""
-        people = self.s["want"].get("people") or 1
+        guests, people = not people, people or self.s["want"].get("people") or 1
+        if cart and all(any("пицц" in w for w in ITEM[i]["name_stems"]) for i, _ in cart) and guests:
+            people = ceil(people / 2)  # пиццу делят на двоих
         mains = [c for c in cart if c[1] is None and ITEM[c[0]]["kind"] in ("main", "soup", "breakfast", "kids") and (ITEM[c[0]]["serves"] or 1) == 1]
         for n, line in enumerate(mains):
             line[1] = max(1, people // len(mains) + (n < people % len(mains)))
@@ -958,6 +1207,11 @@ class Dialog:
                 m = ITEM[line[0]]
                 line[1] = 1 if m["kind"] not in ("drink", "dessert") else ceil(people / 4) if (m["volume_ml"] or 0) >= 800 else people
         return cart
+
+    @staticmethod
+    def big(m):
+        """Блюда «на 4х» и «на компанию» предлагаем после обычных порций."""
+        return (m["serves"] or 1) > 1 or m["kind"] == "group"
 
     def fits_later(self, rest):
         """Гость сам назвал время, и к нему ресторан будет открыт."""
@@ -1126,6 +1380,8 @@ class Dialog:
         old = self.rest()
         s["cart"], s["alt"], s["auto"], s["last"], s["first"] = cart, None, False, None, None
         s.pop("upsold", None)
+        s.pop("dish", None)
+        s.pop("mix", None)
         if old and old != self.rest():
             self.add("replaced")
             s["order"].pop("branch", None)
@@ -1139,7 +1395,8 @@ class Dialog:
         total = picker.total(s["cart"])
         self.add("total", sum=money(total))
         if want.get("budget") and total > want["budget"]:
-            self.add("over_budget", budget=money(want["budget"]), diff=money(total - want["budget"]))
+            stated = want.get("stated") or want["budget"]
+            self.add("over_budget", budget=money(stated), diff=money(total - stated))
         for i, _ in s["cart"]:
             if ITEM[i]["mismatch"]:
                 self.add("mismatch", name=ITEM[i]["title"])
@@ -1172,6 +1429,7 @@ class Dialog:
                 s["cart"] = [c for c in s["cart"] if c[0] not in hit]
                 for item in new:
                     found = self.find(item, rest)
+                    found.sort(key=self.big)
                     if found:
                         s["cart"].append([found[0]["id"], min(item["qty"] or 1, MAX_QTY)])
                         self.add("added", name=found[0]["title"])
@@ -1200,7 +1458,7 @@ class Dialog:
                     self.ask_again()
                     return True
                 if hit and new:
-                    fresh = self.find(new[0], rest)
+                    fresh = sorted(self.find(new[0], rest), key=self.big)
                     if not fresh:
                         self.not_found(new[0], rest)
                         self.ask_again()
@@ -1233,6 +1491,7 @@ class Dialog:
                     return True
                 found = self.find(item, rest)
                 found = [m for m in found if picker.allowed(m, {**s["want"], "spicy": None})] or found
+                found.sort(key=self.big)
                 if not found:
                     self.not_found(item, rest)
                     continue
@@ -1248,6 +1507,25 @@ class Dialog:
             return self.after_edit()
         return False
 
+    def instead(self, text):
+        """«Не бешбармак, а плов»"""
+        s, m = self.s, re.search(r"\bне ([а-я ]+?),? а ([а-я ]+)", menu.norm(text))
+        if not m:
+            return False
+        old, new = ([i for i in parse_items(Text(part)) if i["words"]] for part in m.groups())
+        hit = self.in_cart(old)
+        if not hit or not new or not self.find(new[0], None):
+            return False
+        here = sorted(self.find(new[0], self.rest()), key=self.big)
+        if len(s["cart"]) > 1 and here:
+            s["cart"] = [[here[0]["id"] if i == hit[0] else i, q] for i, q in s["cart"]]
+            return self.after_edit()
+        if not here:
+            self.add("not_here", rest=self.rest(), dish=new[0]["raw"], cuisine=self.cuisine(self.rest()))
+            s["want"].pop("restaurant", None)
+        self.dish_request(new[:1])
+        return True
+
     def in_cart(self, items):
         hit = []
         for item in items:
@@ -1257,6 +1535,7 @@ class Dialog:
 
     def after_edit(self):
         self.s["auto"] = False
+        self.s.pop("dish", None)
         self.show_cart()
         if self.s["stage"] in CHECKOUT:
             self.next_step()
@@ -1290,12 +1569,14 @@ class Dialog:
         if stage == "upsell" and s.get("upsell"):
             offer = s.pop("upsell")
             only_checkout = re.search(r"\bоформ|\bрасимде", menu.norm(text)) and not re.search(r"\bда\b|\bиа\b|добав|\bкос", menu.norm(text))
-            if ("yes" in intents or r["add"]) and not only_checkout:  # «оформляем» не значит «добавь айран»
+            if set(changed) - set(delivery):
+                pass  # гость меняет заказ, а не отвечает на предложение
+            elif ("yes" in intents or r["add"]) and not only_checkout:  # «оформляем» не значит «добавь айран»
                 s["cart"].append([offer, 1])
                 self.add("added", name=ITEM[offer]["title"])
             else:
                 self.add("ok_no")
-            s["upsold"] = True
+            s["upsold"] = not set(changed) - set(delivery)
             if not (set(changed) - set(delivery)):
                 self.next_step()
                 return True
@@ -1307,9 +1588,12 @@ class Dialog:
             self.ask_again()
             return True
         if wishes:
-            if wishes == ["people"] and not s.get("auto"):  # блюда выбрал гость: меняем только количество
-                s["cart"] = self.share([[i, None] for i, _ in s["cart"]])
-                return self.after_edit()
+            if "restaurant" in wishes and set(wishes) <= {"people", "budget", "restaurant"} and s.get("dish") and self.find(s["dish"][0], s["want"]["restaurant"]):
+                self.dish_request(s["dish"])  # «тогда из AFSONA»: блюдо то же
+                return True
+            if set(wishes) <= {"people", "budget"}:
+                self.new_terms(wishes, changed, bool(r.get("eaters")))
+                return True
             if set(wishes) <= {"spicy", "exclude", "note"}:
                 want = {**s["want"], "spicy": None if s["want"].get("spicy") == "any" else s["want"].get("spicy")}
                 bad = [i for i, _ in s["cart"] if not picker.allowed(ITEM[i], want)]
@@ -1328,9 +1612,6 @@ class Dialog:
                     self.add("fix_cart")
                     self.stage("cart", ("Другой вариант", "Басқа нұсқа"), ("Да, оформляем", "Иә, рәсімдейміз"))
                     return True
-            if set(wishes) == {"budget"} and not s.get("auto") and picker.total(s["cart"]) <= s["want"]["budget"]:
-                self.ask_again()
-                return True
             if stage in CHECKOUT and wishes == ["restaurant"] and s["want"]["restaurant"] == self.rest():
                 self.next_step()
                 return True
@@ -1339,6 +1620,7 @@ class Dialog:
         if stage in CHECKOUT:
             return self.checkout_answer(r, text, delivery)
         if delivery:  # «ок, доставка к 19:00»: гость согласен с заказом
+            self.noted(delivery)
             self.accept()
             return True
         if "thanks" in intents and not intents & {"yes", "no"}:
@@ -1365,9 +1647,10 @@ class Dialog:
     def accept(self):
         s = self.s
         if s["want"].get("budget"):  # гость согласился на сумму выше бюджета: это его новый бюджет
+            s["want"].setdefault("stated", s["want"]["budget"])
             s["want"]["budget"] = max(s["want"]["budget"], picker.total(s["cart"]))
         if not s.get("upsold"):
-            item = picker.upsell(s["cart"], {**s["want"], "spicy": "no" if s["want"].get("spicy") != "yes" else None})
+            item = picker.upsell(s["cart"], {**s["want"], "spicy": "no" if s["want"].get("spicy") != "yes" else None}, self.full)
             if item:
                 s["upsell"] = item["id"]
                 return self.offer_upsell()
@@ -1375,12 +1658,12 @@ class Dialog:
 
     def offer_upsell(self):
         s, m = self.s, ITEM[self.s["upsell"]]
-        total, budget = picker.total(s["cart"]), s["want"].get("budget")
+        total = picker.total(s["cart"])
         after = total + m["price_kzt"]
         self.add("upsell", name=m["title"], portion=f" ({m['portion']})" if m["portion"] else "", price=money(m["price_kzt"]), sum=money(after))
-        if budget and after > budget:
-            self.add("upsell_over", diff=money(after - budget))
-        if total < menu.DELIVERY["free_from_city_kzt"] <= after and s["order"].get("method") != "pickup" and s["order"].get("zone") != "suburb":
+        if total < self.free_from() <= after and s["order"].get("method") == "delivery" and s["order"].get("zone"):
+            self.add("bridge_free")
+        elif total < self.free_from() <= after and s["order"].get("method") != "pickup":
             self.add("upsell_free")
         self.stage("upsell", ("Да, добавь", "Иә, қос"), ("Нет, спасибо", "Жоқ, рақмет"))
 
@@ -1442,6 +1725,8 @@ class Dialog:
             if o.get("street"):
                 street = o.pop("street")
                 o["address"] = o["address"] if menu.norm(street) in menu.norm(o["address"]) else f"{street}, {o['address']}"
+            if o.get("area") and o.get("zone") == "suburb" and menu.norm(o["area"])[:5] not in menu.norm(o["address"]):
+                o["address"] = f"{o['area']}, {o['address']}"
             if not o.get("zone"):
                 self.add("ask_zone", city=money(menu.DELIVERY["free_from_city_kzt"]), suburb=money(menu.DELIVERY["free_from_suburb_kzt"]))
                 return self.stage("zone", ("Город", "Қала іші"), ("Пригород", "Қала маңы"))
@@ -1514,6 +1799,12 @@ class Dialog:
         self.add("s_pay", pay=self.t("pay_" + o["payment"]))
         if self.notes():
             self.add("s_note", notes=self.notes(self.lang))
+        for i, _ in s["cart"]:
+            bad = [c for c in menu.conflicts(ITEM[i], s["want"].get("exclude", [])) if c != "?"]
+            if bad and s.get("allergy"):
+                self.add("conflict", name=ITEM[i]["title"], what=self.what(bad))
+        if s.get("allergy"):
+            self.add("allergy_check", what=self.what(s["allergy"]))
         if need is None:
             self.add("total", sum=money(total))
         elif need == 0:

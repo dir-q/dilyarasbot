@@ -136,6 +136,10 @@ def build_set(restaurant, want, shown=()):
     if not meals:
         return None
     special, table = [], items
+    if want.get("kids_n"):  # детям блюда из детского меню, если оно есть в ресторане
+        pool = [m for m in items if m["kind"] == "kids" and not m["mismatch"] and m["id"] not in shown and (not budget or m["price_kzt"] <= share)]
+        if pool:
+            special.append([min(pool, key=lambda m: abs(m["price_kzt"] - 2500))["id"], want["kids_n"]])
     for diet in want.get("diets") or []:  # «один не ест мясо»: ему отдельное блюдо, остальным любые
         extra = want.get("exclude", []) + diet["exclude"]
         own = {**want, "exclude": extra, "proteins": None}
@@ -163,9 +167,27 @@ def build_set(restaurant, want, shown=()):
             chosen += _variety(pool, 1, target, want)
     chosen += _variety([m for m in meals if m not in chosen], count - len(chosen), target, want)
     cart = [[m["id"], people // len(chosen) + (n < people % len(chosen))] for n, m in enumerate(chosen)]
+    if company and budget and len(chosen) < 2:
+        cart = _mix([m for m in items if is_meal(m, want) and m["id"] not in shown and m["kind"] not in ("salad", "breakfast")
+                     and (want.get("spicy") == "yes" or not m["spicy_dish"])], people, budget) or cart
     if company:
         cart = join(cart + _table(items, cart, people, budget, want))
     return cart + ([[drink["id"], people]] if drink else [])
+
+
+def _mix(meals, people, budget):
+    """Денег впритык: вместо 15 одинаковых порций три недорогих блюда, дешёвого побольше."""
+    meals = sorted(meals, key=lambda m: m["price_kzt"])[:3]
+    if len(meals) < 2:
+        return None
+    count = [people // len(meals) + (n < people % len(meals)) for n in range(len(meals))]
+    while sum(m["price_kzt"] * q for m, q in zip(meals, count)) > budget * 0.9:  # остальное на хлеб и напитки
+        last = max(n for n, q in enumerate(count) if q)
+        if last == 0 or count[last] == 1 and last == 1:
+            return None
+        count[last] -= 1
+        count[0] += 1
+    return [[m["id"], q] for m, q in zip(meals, count) if q]
 
 
 def _table(items, cart, people, budget, want):
@@ -225,7 +247,7 @@ PAIRS = [("плов|лагман|манты|бешбармак|куырдак|с
          ("торт|десерт|чизкейк|круассан|завтрак|сырник|омлет|вафл|каша", ["капучино", "чай", "сок", "лимонад"])]
 
 
-def upsell(cart, want):
+def upsell(cart, want, cost=lambda total: total):
     """Одна подходящая позиция из того же ресторана: напиток, а если он уже есть, десерт или салат."""
     have = [menu.BY_ID[i] for i, _ in cart]
     kinds = {m["kind"] for m in have}
@@ -233,7 +255,6 @@ def upsell(cart, want):
     if any(m["kind"] == "combo" for m in have) and any(w in inside for w in ("кола", "компот", "чай", "айс ти", "морс")):
         kinds.add("drink")
     items = [m for m in menu.restaurant_items(have[0]["restaurant"]) if allowed(m, want) and not m["mismatch"]]
-    left = want["budget"] - total(cart) if want.get("budget") else None
     options = []
     for kind in ("drink", "dessert", "salad", "side"):
         if kind in kinds:
@@ -248,10 +269,6 @@ def upsell(cart, want):
             liked = liked or [m for w in ("капучино", "сок", "кола", "компот") for m in pool if re.search(rf"\b{w}", menu.norm(m["name"]))]
             pool = liked + [m for m in pool if m not in liked]
         options += pool
-    if left is not None:
-        cheap = [m for m in options if m["price_kzt"] <= left]
-        if cheap:
-            return cheap[0]
-        # В бюджет ничего не входит: предлагаем самое недорогое, а бот честно предупредит о превышении.
-        return min(options, key=lambda m: m["price_kzt"]) if options else None
+    if want.get("budget"):  # что не входит в бюджет, не предлагаем совсем
+        options = [m for m in options if cost(total(cart) + m["price_kzt"]) <= want["budget"]]
     return options[0] if options else None

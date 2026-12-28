@@ -78,7 +78,8 @@ def merge(result, data):
     exclude = list(dict.fromkeys(filter(None, (canon(str(x)) for x in data.get("exclude") or []))))  # «сүт өнімдері» и «ет» → названия из базы
     fill("exclude", exclude, bool(exclude))
     result["chat"] = data.get("chat")
-    if data.get("intent") in INTENTS[1:] and not result["intents"]:
+    known = any(result.get(k) for k in ("people", "budget", "qty", "zone", "address"))
+    if data.get("intent") in INTENTS[1:] and not result["intents"] and not (known and data["intent"] in ("yes", "no")):  # «нас будет 15» это не «да»
         result["intents"].add(data["intent"])
     dishes = [d for d in data.get("dishes") or [] if isinstance(d, dict) and str(d.get("name", "")).strip()]
     if dishes or result["left"]:
