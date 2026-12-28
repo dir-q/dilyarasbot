@@ -1,4 +1,4 @@
-"""Веб-сервер: веб-чат, приём сообщений WhatsApp (Meta или Twilio) и панель ресторана."""
+"""Веб-сервер: веб-чат, приём сообщений WhatsApp (Meta, 360dialog или Twilio) и панель ресторана."""
 import base64
 import hashlib
 import hmac
@@ -76,29 +76,82 @@ def meta_message():
     expected = "sha256=" + hmac.new(secret.encode(), request.get_data(), hashlib.sha256).hexdigest()
     if not secret or not hmac.compare_digest(request.headers.get("X-Hub-Signature-256", "").encode(), expected.encode()):
         abort(403)  # сообщение прислала не Meta
+    receive(meta_reply)
+    return "ok"
+
+
+def receive(reply):
+    """Достаёт сообщения гостей из запроса. У Meta и 360dialog формат одинаковый."""
     for entry in (request.get_json(silent=True) or {}).get("entry", []):
         for change in entry.get("changes", []):
             for message in change.get("value", {}).get("messages", []):
                 if storage.first_time(message["id"]):
-                    # Отвечаем в фоне: Meta ждёт быстрый ответ 200
-                    threading.Thread(target=meta_reply, args=(message,), daemon=True).start()
-    return "ok"
+                    # Отвечаем в фоне: WhatsApp ждёт быстрый ответ 200
+                    threading.Thread(target=reply, args=(message,), daemon=True).start()
 
 
 def meta_reply(message):
+    version = os.environ.get("META_API_VERSION", "v23.0")
+    send(message, f"https://graph.facebook.com/{version}/{os.environ.get('META_PHONE_NUMBER_ID')}/messages",
+         {"Authorization": f"Bearer {os.environ.get('META_TOKEN')}"}, "Meta")
+
+
+def send(message, url, headers, service):
+    """Готовит ответ на сообщение гостя и отправляет его в WhatsApp."""
+    # Если гость скрыл номер, вместо него приходит from_user_id, и отвечать надо в поле recipient
+    field, sender = ("to", message["from"]) if message.get("from") else ("recipient", message["from_user_id"])
     if message.get("type") == "text":
-        text = answer("wa:" + message["from"], message["text"]["body"])["text"]
+        text = answer("wa:" + sender, message["text"]["body"])["text"]
     else:
         text = say("ru", "media") + "\n" + say("kk", "media")
-    version = os.environ.get("META_API_VERSION", "v23.0")
     try:
-        r = requests.post(f"https://graph.facebook.com/{version}/{os.environ['META_PHONE_NUMBER_ID']}/messages", timeout=15,
-                          headers={"Authorization": f"Bearer {os.environ['META_TOKEN']}"},
-                          json={"messaging_product": "whatsapp", "to": message["from"], "type": "text", "text": {"body": text[:4096]}})
-        if not r.ok:
-            logging.error("Meta не приняла ответ: %s %s", r.status_code, r.text[:300])
-    except (requests.RequestException, KeyError) as error:
-        logging.error("Не удалось ответить в WhatsApp: %s", type(error).__name__)
+        r = requests.post(url, headers=headers, timeout=15, json={
+            "messaging_product": "whatsapp", "recipient_type": "individual", field: sender, "type": "text", "text": {"body": text[:4096]}})
+        if r.status_code == 429:
+            logging.error("%s: лимит сообщений закончился (в песочнице 360dialog их всего 25)", service)
+        elif not r.ok:
+            logging.error("%s не принял ответ: %s %s", service, r.status_code, r.text[:300])
+    except requests.RequestException as error:
+        logging.error("Не удалось ответить через %s: %s", service, type(error).__name__)
+
+
+# --- WhatsApp через песочницу 360dialog (без Facebook) ----------------------------
+
+D360 = "https://waba-sandbox.360dialog.io/v1"
+
+
+def d360_secret():
+    """360dialog не подписывает запросы. Поэтому в адресе есть секретная часть, её знают только он и мы."""
+    key = os.environ.get("D360_API_KEY", "")
+    return hmac.new(key.encode(), b"webhook", hashlib.sha256).hexdigest()[:32] if key else ""
+
+
+@app.post("/whatsapp/360dialog/<secret>")
+def d360_message(secret):
+    if not d360_secret() or not hmac.compare_digest(secret.encode(), d360_secret().encode()):
+        abort(403)
+    receive(d360_reply)
+    return "ok"
+
+
+def d360_reply(message):
+    send(message, D360 + "/messages", {"D360-API-KEY": os.environ["D360_API_KEY"]}, "360dialog")
+
+
+def d360_connect():
+    """При запуске сами сообщаем 360dialog адрес бота. RENDER_EXTERNAL_URL сервер Render задаёт автоматически."""
+    site = os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+    if not d360_secret() or not site:
+        return
+    try:
+        r = requests.post(D360 + "/configs/webhook", headers={"D360-API-KEY": os.environ["D360_API_KEY"]}, timeout=15,
+                          json={"url": f"{site.rstrip('/')}/whatsapp/360dialog/{d360_secret()}"})
+        logging.info("360dialog: адрес бота %s", "записан" if r.ok else f"не принят, ошибка {r.status_code}")
+    except requests.RequestException as error:
+        logging.error("360dialog: не удалось записать адрес бота: %s", type(error).__name__)
+
+
+threading.Thread(target=d360_connect, daemon=True).start()
 
 
 # --- WhatsApp через песочницу Twilio --------------------------------------------

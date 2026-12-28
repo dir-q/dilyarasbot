@@ -218,6 +218,39 @@ def test_meta_webhook(monkeypatch):
     assert len(got) == 1
 
 
+def test_360dialog(monkeypatch):
+    monkeypatch.setenv("D360_API_KEY", "key")
+    monkeypatch.setenv("RENDER_EXTERNAL_URL", "https://bot.test")
+    calls = []
+
+    def post(url, headers, json, timeout):
+        calls.append((url, headers, json))
+        return type("R", (), {"ok": True, "status_code": 200})()
+    monkeypatch.setattr(server.requests, "post", post)
+    monkeypatch.setattr(server.threading, "Thread", lambda target, args, daemon: type("T", (), {"start": lambda self: target(*args)})())
+    server.d360_connect()
+    url, headers, body = calls.pop()
+    assert url.endswith("/v1/configs/webhook") and headers == {"D360-API-KEY": "key"}
+    path = body["url"].removeprefix("https://bot.test")
+    client = server.app.test_client()
+
+    def message(**sender):
+        return {"entry": [{"changes": [{"value": {"messages": [{"id": str(sender), **sender, "type": "text", "text": {"body": "привет"}}]}}]}]}
+    assert client.post("/whatsapp/360dialog/wrong", json=message(**{"from": "7700"})).status_code == 403 and not calls
+    assert client.post(path, json=message(**{"from": "7700"})).status_code == 200
+    assert calls[-1][0].endswith("/v1/messages") and calls[-1][2]["to"] == "7700" and "MK Family" in calls[-1][2]["text"]["body"]
+    client.post(path, json=message(from_user_id="KZ.1"))  # номер скрыт
+    assert calls[-1][2]["recipient"] == "KZ.1" and "to" not in calls[-1][2]
+    client.post(path, json={"entry": [{"changes": [{"value": {"statuses": [{"id": "x", "status": "read"}]}}]}]})
+    assert len(calls) == 2  # на отметку «прочитано» не отвечаем
+
+
+def test_short_video_script():
+    """Сценарий видео из README: весь заказ за 4 ответа бота."""
+    answers, _ = talk("Сәлем! Хочу что-нибудь азиатское, нас двое, до 7000", "да, доставка на ул. Тестовая 5, город, к 19:00, картой", "нет", "да")
+    assert "Wok Point" in answers[0] and "Добавить к заказу" in answers[1] and "Подтверждаете" in answers[2] and "передан оператору" in answers[3]
+
+
 def test_twilio_webhook(monkeypatch):
     monkeypatch.setenv("TWILIO_AUTH_TOKEN", "t")
     monkeypatch.setenv("PUBLIC_URL", "https://bot.test")
