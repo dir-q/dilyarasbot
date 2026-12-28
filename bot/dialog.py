@@ -20,6 +20,8 @@ ITEM = menu.BY_ID
 CHECKOUT = ("method", "branch", "address", "zone", "time", "payment", "confirm")
 MAX_QTY, MAX_PEOPLE = 50, 60
 CHANGE_RX = "врем|уакыт|адрес|мекен|оплат|толем|доставк|жеткиз|самовывоз"
+# «расскажи про плов», «опиши менемен»: вопрос о блюде, если оно есть в меню
+ABOUT = r"\b(?:расскаж\w*|опиш\w*|описани\w*|туралы|сипатта\w*|тусиндир\w*|что это|это что|что за)\b"
 
 
 class Dialog:
@@ -91,6 +93,8 @@ class Dialog:
     def reply(self, text):
         before, self.text = self.s["stage"], text
         r = parse(text, before, self.lang)
+        r["titled"] = menu.titled(text) if r["explain"] or "composition" in r["intents"] or re.search(ABOUT, menu.norm(text)) else []
+        r["special"] = r["special"] or bool(r["titled"])  # точное название из меню: AI не нужен
         nothing = not (r["intents"] or r["items"] or any(k in r for k in ("people", "budget", "spicy", "cuisine", "restaurant", "exclude", "time", "method", "zone", "address", "payment")) or r["vague"] or r["qty"] or r["list"] or r["special"] or r["diets"])
         picked = before == "options" and re.search(r"\d|перв|втор|трет|биринш|екинш|ушинш", menu.norm(text))
         if r["place"] and r["correction"] and before in CHECKOUT:
@@ -124,6 +128,8 @@ class Dialog:
         s["greeted"] = True
         if r["compare"]:
             return self.compare(r)
+        if r["titled"]:
+            return self.describe(r)
         if r["explain"] and self.explain(r):
             return
         if r["objection"]:
@@ -310,7 +316,7 @@ class Dialog:
                 s["congrats"] = True
                 self.add("congrats")
             return False
-        elif re.search(r"(?:расскажи\w*|что (?:за|такое)|что это за|чем (?:отлича|хорош|славит|знаменит)\w*|туралы айт\w*)", clean) and r.get("restaurant"):
+        elif re.search(r"(?:расскажи\w*|что (?:за|такое)|что это за|чем (?:отлича|хорош|славит|знаменит)\w*|туралы айт\w*|деген\w* (?:не|кандай))", clean) and r.get("restaurant"):
             for name in r["restaurants"]:
                 self.about(name)
         elif re.search(r"(?:как(?:ой|ие)|что|какой из) (?:\w+ ){0,3}(?:лучш|хорош|посовету|интересн)\w*.{0,20}(?:ресторан|заведен|место|кафе)|(?:лучш|хорош)\w+ (?:ресторан|место|заведение)|чем (?:они |рестораны )?отлича|куда (?:лучше )?(?:сходить|пойти)|какой ресторан|расскажи\w* (?:о|про) (?:ваших |ваши )?(?:рестора|заведен)\w*|какое (?:место|заведение)|кай мейрамхана", clean) and not r.get("restaurant"):
@@ -515,22 +521,82 @@ class Dialog:
         """Неизвестное слово сразу после «хочу», «дайте»: гость точно просит блюдо."""
         return bool(item["words"]) and bool(re.search(rf"(?:хочу|хотим|дайте|нуж\w+|закажи\w*|есть ли) {re.escape(item['words'][0])}", menu.norm(text)))
 
+    def about_dish(self, m, limit=400):
+        """Строка о блюде: цена, ресторан и описание или состав из базы."""
+        about = m["description"] or m["composition"] or self.t("no_desc")
+        if len(about) > limit:
+            about = about[:limit].rsplit(" ", 1)[0].rstrip(" ,.;:") + "…"
+        self.lines.append(f"{self.line(m['id'])} ({m['restaurant']}). {about}")
+        if m["mismatch"]:
+            self.add("mismatch", name=m["title"])
+
+    @staticmethod
+    def general(words):
+        """Ключ общего объяснения, если оно у нас есть."""
+        return next((g for w in words for g in GLOSSARY if menu.stem(w) == g or len(g) > 4 and menu.norm(w).startswith(g)), None)
+
+    def describe(self, r):
+        """Гость назвал блюдо точно как в меню: рассказываем именно о нём."""
+        found, near = r["titled"], {ITEM[i]["restaurant"] for i in [c[0] for c in self.s["cart"]] + list(self.s.get("options") or [])}
+        if r.get("restaurant"):
+            found = [m for m in found if m["restaurant"] == r["restaurant"]] or found
+        found = sorted(found, key=lambda m: (m["restaurant"] not in near, not (m["description"] or m["composition"])))
+        names = [w for w in menu.words(found[0]["name"]) if len(w) > 2]
+        key = self.general(names)
+        if key and (len(names) <= 2 or not (found[0]["description"] or found[0]["composition"])):
+            self.add("explain", name=next(w for w in names if self.general([w]) == key), about=GLOSSARY[key][self.lang == "kk"])
+        for m in found[:3]:
+            self.about_dish(m)
+        if not any(m["description"] or m["composition"] for m in found[:3]):
+            storage.event("operator", f"что такое {found[0]['title']}")
+        elif "composition" in r["intents"]:
+            self.add("not_full")
+        self.ask_again()
+
     def explain(self, r):
         """«Что такое менемен?» Заказ при этом не меняем."""
-        kk = self.lang == "kk"
+        kk, s = self.lang == "kk", self.s
         items = [i for i in r["items"] if i["words"]]
         if not items:
-            r["intents"].add("composition")  # «что это такое?» про блюда из заказа
+            clean = menu.norm(self.text)
+            names = r.get("restaurants") or ([self.rest()] if re.search(r"ресторан|заведени|мейрамхана", clean) and self.rest() else [])
+            if names:  # «что такое Wok Point?», «что это за ресторан?»
+                for name in names:
+                    self.about(name)
+                self.ask_again()
+                return True
+            topic = "delivery_info" if re.search(r"достав|жеткиз", clean) else "who" if re.search(r"mk ?family|\bбот", clean) else None
+            if topic:
+                r["intents"].add(topic)
+                return False
+            offered = [s["upsell"]] if s["stage"] == "upsell" and s.get("upsell") else list(s.get("options") or []) if s["stage"] == "options" else [c[0] for c in s["cart"]]
+            if s["cart"] and s.get("alt") and re.search(r"втор\w+|екинши\w*", menu.norm(self.text)):
+                offered = [c[0] for c in s["alt"]]  # «что такое второй вариант?»
+            number = re.search(r"\b([1-9])\b", menu.norm(self.text))
+            if number and s["stage"] == "options" and int(number[1]) <= len(offered):
+                offered = [offered[int(number[1]) - 1]]
+            if not offered:
+                r["intents"].add("composition")
+                return False
+            for i in offered[:10]:  # «что это такое?» про блюда, которые бот только что предложил
+                self.about_dish(ITEM[i], 400 if len(offered) < 4 else 140)
+            self.add("not_full")
+            self.ask_again()
+            return True
+        strict = re.search(r"что (?:это )?(?:такое|за (?:блюдо|еда|напиток))|объясни|деген|туралы", menu.norm(self.text))
+        if not strict and not any(self.find(i, None) or self.general(i["words"]) for i in items):
+            r["items"], r["special"], r["vague"] = [], False, False  # «что за шум?» это не вопрос о блюде
             return False
         for item in items[:2]:
             name = item["raw"] or " ".join(item["words"])
-            about = next((GLOSSARY[g] for w in item["words"] for g in GLOSSARY if menu.stem(w) == g or len(g) > 4 and menu.norm(w).startswith(g)), None)
-            found = [m for m in self.find(item, r.get("restaurant")) if m["description"] and not m["mismatch"]]
+            about = GLOSSARY.get(self.general(item["words"]))
+            found = [m for m in self.find(item, r.get("restaurant")) if (m["description"] or m["composition"]) and not m["mismatch"]]
             if about:
                 self.add("explain", name=name, about=about[kk])
             if found:
                 self.add("in_menu")
-                self.lines += [f"{self.line(m['id'])} ({m['restaurant']}). {m['description'][:220]}" for m in found[:2]]
+                for m in found[:2]:
+                    self.about_dish(m)
             if not about and not found:
                 storage.event("operator", f"что такое {name}")
                 self.add("explain_no", name=name)
