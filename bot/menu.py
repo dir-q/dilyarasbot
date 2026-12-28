@@ -243,37 +243,6 @@ def match_score(item, terms):
     return score if score > len(terms) or not terms else 0
 
 
-# Слова вопроса, которые не относятся к названию блюда: «а что это за блюдо такое, X, у вас в меню?»
-ASKING = {stem(w) for w in words(
-    "что это такое такой за блюдо еда напиток значит значить объясни объясните объяснить расскажи расскажите подробнее про о об опиши опишите описание "
-    "из чего состоит сделан сделано сделана готовят состав входит в ингредиенты какие какой какая а и мне можете пожалуйста не знаю понимаю понял поняла "
-    "ваш ваше вашем меню у вас там его она он оно есть вообще ну эта этот название "
-    "деген дегенимиз не немене кандай тагам ас бул ол курамы курамында кирами кирады неден жасалган жасалады туралы айтшы айтып бер берши тусиндир тусиндирши сипаттамасы мазир бар")}
-KZ_CASES = ("нын", "нин", "дын", "дин", "тын", "тин", *KZ_ENDINGS)
-
-
-def _forms(word):
-    """«менеменнің» → менемен"""
-    return {word, stem(word)} | {stem(word[:-len(e)]) for e in KZ_CASES if word.endswith(e) and len(word) - len(e) >= 3}
-
-
-def titled(text):
-    """Блюда, которые гость назвал точно как в меню. Если в вопросе есть лишние слова, вернёт пусто."""
-    asked = [_forms(w) for w in words(text)]
-    extra = ASKING | {stem(w) for name in RESTAURANTS for w in words(name)}
-    best, size = [], 0
-    for m in MENU:
-        name = [stem(w) for w in words(m["name"])]
-        n = len(name)
-        if not n or n < size:
-            continue
-        for i in range(len(asked) - n + 1):
-            if all(name[k] in asked[i + k] for k in range(n)) and all(forms & extra for forms in asked[:i] + asked[i + n:]):
-                best, size = (best if n == size else []) + [m], n
-                break
-    return best
-
-
 def search(query_words, restaurant=None):
     """Блюда, в которых есть все слова гостя. Лучшие и более точные идут первыми."""
     terms = [expand(w) for w in query_words]
