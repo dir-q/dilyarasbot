@@ -6,6 +6,9 @@ import logging
 import os
 import secrets
 import threading
+import sys
+import time
+import traceback
 from collections import defaultdict
 from xml.sax.saxutils import escape
 
@@ -16,7 +19,9 @@ from bot import menu, storage
 from bot.dialog import Dialog
 from bot.texts import say
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, format="%(levelname)s pid=%(process)d thread=%(threadName)s %(name)s: %(message)s")
+logging.getLogger("urllib3.connectionpool").setLevel(logging.DEBUG)
+logging.warning("WA NET V2: diagnostics enabled pid=%s", os.getpid())
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
@@ -130,17 +135,43 @@ def send(message, url, headers, service):
         text = answer("wa:" + sender, message["text"]["body"])["text"]
     else:
         text = say("ru", "media") + "\n" + say("kk", "media")
+    started = time.monotonic()
+    target = threading.get_ident()
+    request_id = secrets.token_hex(4)
+    done = threading.Event()
+
+    def watchdog():
+        if done.is_set():
+            return
+        frame = sys._current_frames().get(target)
+        # Only file/function/line metadata: no locals, tokens or message bodies.
+        stack = " > ".join(f"{os.path.basename(f.filename)}:{f.lineno}:{f.name}"
+                           for f in traceback.extract_stack(frame)) if frame else "thread missing"
+        logging.warning("WA NET %s: WATCHDOG elapsed=%.1fs pid=%s stack=%s",
+                        request_id, time.monotonic() - started, os.getpid(), stack)
+
+    timer = threading.Timer(30, watchdog)
+    timer.daemon = True
+    timer.start()
     try:
-        logging.warning("WA DEBUG: sending API request via %s", service)
-        r = requests.post(url, headers=headers, timeout=15, json={
-            "messaging_product": "whatsapp", "recipient_type": "individual", field: sender, "type": "text", "text": {"body": text[:4096]}})
-        logging.warning("WA DEBUG: API HTTP %s", r.status_code)
-        if r.status_code == 429:
-            logging.error("%s: лимит сообщений закончился (в песочнице 360dialog их всего 25)", service)
-        elif not r.ok:
-            logging.error("%s не принял ответ: %s %s", service, r.status_code, r.text[:300])
-    except requests.RequestException as error:
-        logging.error("Не удалось ответить через %s: %s", service, type(error).__name__)
+        logging.warning("WA NET %s: sending API request via %s connect=10s read=15s", request_id, service)
+        with requests.post(url, headers=headers, timeout=(10, 15), stream=True, json={
+            "messaging_product": "whatsapp", "recipient_type": "individual", field: sender, "type": "text", "text": {"body": text[:4096]}}) as r:
+            logging.warning("WA NET %s: API HTTP %s headers received elapsed=%.2fs", request_id, r.status_code, time.monotonic() - started)
+            r.content
+            logging.warning("WA NET %s: response body received elapsed=%.2fs", request_id, time.monotonic() - started)
+            if r.status_code == 429:
+                logging.error("%s: API rate limit (HTTP 429)", service)
+            elif not r.ok:
+                logging.error("%s: API rejected request HTTP %s", service, r.status_code)
+    except Exception as error:
+        logging.error("WA NET %s: exception=%s elapsed=%.2fs", request_id, type(error).__name__, time.monotonic() - started)
+        if not isinstance(error, requests.RequestException):
+            raise
+    finally:
+        done.set()
+        timer.cancel()
+        logging.warning("WA NET %s: request finished elapsed=%.2fs", request_id, time.monotonic() - started)
 
 
 # --- WhatsApp через песочницу 360dialog (без Facebook) ----------------------------
