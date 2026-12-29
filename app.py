@@ -25,15 +25,21 @@ locks = defaultdict(threading.Lock)
 
 def answer(raw_user, text):
     """Общий вход для всех каналов: сообщение гостя → ответ бота."""
+    logging.warning("WA DEBUG: answer entered")
     user = storage.user_id(raw_user)
     with locks[user]:  # два сообщения одного гостя обрабатываем по очереди
+        logging.warning("WA DEBUG: lock acquired; loading state")
         state = storage.load(user)
+        logging.warning("WA DEBUG: state loaded; dialog starting")
         try:
             reply = Dialog(user, state).reply(text)
+            logging.warning("WA DEBUG: dialog finished")
         except Exception:
             logging.exception("Ошибка в диалоге")
             return {"text": say(state.get("lang", "ru"), "error"), "buttons": []}
+        logging.warning("WA DEBUG: saving state")
         storage.save(user, state)
+        logging.warning("WA DEBUG: state saved")
         return reply
 
 
@@ -82,12 +88,31 @@ def meta_message():
 
 def receive(reply):
     """Достаёт сообщения гостей из запроса. У Meta и 360dialog формат одинаковый."""
-    for entry in (request.get_json(silent=True) or {}).get("entry", []):
+    data = request.get_json(silent=True) or {}
+    logging.warning("WA DEBUG: webhook keys=%s", list(data.keys()))
+    for entry in data.get("entry", []):
         for change in entry.get("changes", []):
-            for message in change.get("value", {}).get("messages", []):
+            value = change.get("value", {})
+            logging.warning("WA DEBUG: messages=%s statuses=%s", len(value.get("messages", [])), len(value.get("statuses", [])))
+            for message in value.get("messages", []):
+                logging.warning("WA DEBUG: incoming type=%s", message.get("type"))
+                logging.warning("WA DEBUG: checking duplicate")
                 if storage.first_time(message["id"]):
-                    # Отвечаем в фоне: WhatsApp ждёт быстрый ответ 200
-                    threading.Thread(target=reply, args=(message,), daemon=True).start()
+                    logging.warning("WA DEBUG: new message; starting thread")
+                    threading.Thread(target=logged_reply, args=(reply, message), daemon=True).start()
+                else:
+                    logging.warning("WA DEBUG: duplicate skipped")
+
+
+def logged_reply(reply, message):
+    logging.warning("WA DEBUG: thread started")
+    try:
+        reply(message)
+    except Exception as error:
+        logging.error("WA DEBUG: thread failed: %s", type(error).__name__)
+        raise
+    finally:
+        logging.warning("WA DEBUG: thread finished")
 
 
 def meta_reply(message):
@@ -98,6 +123,7 @@ def meta_reply(message):
 
 def send(message, url, headers, service):
     """Готовит ответ на сообщение гостя и отправляет его в WhatsApp."""
+    logging.warning("WA DEBUG: preparing reply via %s", service)
     # Если гость скрыл номер, вместо него приходит from_user_id, и отвечать надо в поле recipient
     field, sender = ("to", message["from"]) if message.get("from") else ("recipient", message["from_user_id"])
     if message.get("type") == "text":
@@ -105,8 +131,10 @@ def send(message, url, headers, service):
     else:
         text = say("ru", "media") + "\n" + say("kk", "media")
     try:
+        logging.warning("WA DEBUG: sending API request via %s", service)
         r = requests.post(url, headers=headers, timeout=15, json={
             "messaging_product": "whatsapp", "recipient_type": "individual", field: sender, "type": "text", "text": {"body": text[:4096]}})
+        logging.warning("WA DEBUG: API HTTP %s", r.status_code)
         if r.status_code == 429:
             logging.error("%s: лимит сообщений закончился (в песочнице 360dialog их всего 25)", service)
         elif not r.ok:
