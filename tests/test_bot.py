@@ -137,7 +137,7 @@ def test_restrictions_respected(people, rule):
     for rest in menu.RESTAURANTS:
         for item_id, _ in picker.build_set(rest, {"people": people, "exclude": [rule], "spicy": "no"}) or []:
             item = menu.BY_ID[item_id]
-            assert item["description"] and not re.search(menu.RESTRICTIONS[rule], item["text"]) and not item["spicy_dish"]
+            assert item["description"] and not any(re.search(menu.RESTRICTIONS[rule], text) for text in menu.evidence(item, rule)) and not item["spicy_dish"]
 
 
 # --- Бюджет и цены ---
@@ -764,3 +764,139 @@ def test_ai_cannot_drop_missing_ingredient(monkeypatch):
 def test_real_dishes_are_never_denied():
     for title in sorted({m["title"] for m in menu.MENU}):
         assert "Такого блюда у нас нет" not in last(title), title
+
+
+# --- Убрать одно блюдо из набора ---
+
+TWO = "плов и лагман на двоих, до 15000"
+
+
+def left(*messages):
+    """Что осталось в заказе: «Плов×1, Лагман×1»."""
+    return ", ".join(f"{menu.BY_ID[i]['title'].split()[0]}×{q}" for i, q in talk(*messages)[1]["cart"])
+
+
+@pytest.mark.parametrize("text", [
+    "убери лагман", "лагман алып таста", "мне не нравится лагман, убери", "лагман не надо", "лагман не нужен", "лагман не нравится", "не хочу лагман", "без лагмана", "лагман лишний", "мне лагман не подходит",
+    "лагман керек емес", "лағман керек емес", "лағман ұнамайды", "лағманды қаламаймын", "лагмансыз", "лағманды өшір", "исключи лагман", "откажусь от лагмана",
+    "убери второе блюдо", "убери 2", "второе не надо", "убери последнее", "екіншісін алып таста", "екіншісі ұнамайды", "убери все кроме плова", "оставь только плов",
+    "плов хороший, а лагман не надо", "лагман убери, а плов оставь", "убери 1 лагман", "лаган не надо", "лагман не надо, оформляем",
+])
+def test_remove_one_dish(text):
+    assert left(TWO, text) == "Плов×1"
+
+
+@pytest.mark.parametrize("text", ["не хочу лагман, хочу манты", "лагман не надо, лучше манты", "замени лагман на манты", "лагман лишний, замени на манты", "лағман керек емес, манты қосыңыз"])
+def test_remove_and_take_other(text):
+    assert left(TWO, text) == "Плов×1, Манты×1"
+
+
+@pytest.mark.parametrize("text", ["без лука", "не ем мясо", "лагман без лука", "без острого", "бешбармак не надо", "убери пятое", "убери пиццу", "не хочу ждать", "лагман не острый"])
+def test_not_a_removal(text):
+    assert left(TWO, text) == "Плов×1, Лагман×1"
+
+
+def test_restriction_is_still_restriction():
+    assert talk(TWO, "без лука")[1]["want"]["exclude"] == ["лук"]
+    assert talk(TWO, "лагман не надо")[1]["want"].get("exclude", []) == []
+
+
+def test_remove_this_asks_which():
+    assert "Что убрать?" in last(TWO, "убери это") and left(TWO, "убери это") == "Плов×1, Лагман×1"
+    for answer in ("2", "второе", "лагман"):
+        assert left(TWO, "убери это", answer) == "Плов×1"
+    assert left(TWO, "убери это", "ничего") == "Плов×1, Лагман×1"
+    assert left("плов на двоих", "добавь колу", "убери ее") == "Плов×2"
+
+
+def test_refused_addition_is_not_added():
+    for text in ("айран не надо", "не надо айран", "без айрана", "айран керек емес"):
+        assert left(TWO, "да", text) == "Плов×1, Лагман×1"
+
+
+def test_remove_from_big_set():
+    big = "нас 12, офисный обед, бюджет 40000"
+    before, after = (talk(*m)[1]["cart"] for m in ((big,), (big, "манты с тыквой не надо")))
+    assert [c for c in before if "тыквой" not in menu.BY_ID[c[0]]["title"]] == after
+    assert not any(menu.BY_ID[i]["kind"] == "drink" for i, _ in talk(big, "напитки не надо")[1]["cart"])
+
+
+def test_remove_during_checkout_keeps_details():
+    state = talk(TWO, "да", "нет", "доставка", "Абая 5", "город", "лагман не надо")[1]
+    assert len(state["cart"]) == 1 and state["order"]["address"] == "Абая 5"
+
+
+# --- Блюда без мяса, второй вариант, отказ части гостей ---
+
+@pytest.mark.parametrize("text, dish", [
+    ("Я вегетарианец, хочу манты с тыквой без лука, на 1 человека. Бюджет 6000 тенге, самовывоз.", "Манты с тыквой"),
+    ("я вегетарианец, хочу самсу с тыквой", "Самса с тыквой"), ("овощи на мангале, мясо не ем", "Овощи на мангале"),
+])
+def test_meatless_dish_is_allowed(text, dish):
+    answers, state = talk(text)
+    assert [menu.BY_ID[i]["title"] for i, _ in state["cart"]] == [dish] and "не подходит" not in answers[0]
+
+
+def test_meat_dishes_still_blocked():
+    for item in menu.MENU:
+        if re.search(r"^манты (?:микс|с мясом|каурма|«афсона)|^самса (?:с мясом|с курицей)|бургер|^плов|лагман", menu.norm(item["name"])) and item["kind"] in ("main", "bread"):
+            assert menu.conflicts(item, ["мясо"]), item["name"]
+
+
+def test_no_grams_per_person():
+    for text in ("кофе на троих", "кофе на восьмерых", "нас 12, офисный обед, бюджет 40000", "12 адамбыз, 40000 теңге"):
+        assert not re.search(r"на человека|голодным|адамға шамамен|аш қалмайды", talk(text)[0][0])
+
+
+SETS = "азиатское на двоих до 7000"
+
+
+def rest_of(*messages):
+    return menu.BY_ID[talk(*messages)[1]["cart"][0][0]]["restaurant"]
+
+
+@pytest.mark.parametrize("text, extra", [
+    ("Давай второе, добавь напиток.", 1), ("второй вариант и колу", 1), ("2, добавь напиток", 1), ("екінші нұсқа, сусын қосыңыз", 1), ("мне больше нравится второй, добавь колу", 1),
+    ("давай второе", 0), ("второе, самовывоз", 0), ("екіншісін алайық", 0), ("второй вариант, без напитков", 0), ("хочу второй ресторан", 0),
+])
+def test_second_set_then_the_rest(text, extra):
+    alt = talk(SETS)[1]["alt"]
+    cart = talk(SETS, text)[1]["cart"]
+    assert cart[:len(alt)] == alt and len(cart) == len(alt) + extra
+    assert len({menu.BY_ID[i]["restaurant"] for i, _ in cart}) == 1
+
+
+def test_switching_between_sets():
+    first, second = rest_of(SETS), rest_of(SETS, "2")
+    assert first != second
+    assert rest_of(SETS, "2", "2") == second and rest_of(SETS, "2", "первый") == first
+    assert rest_of(SETS, "2", "давай первый, добавь колу") == first and rest_of(SETS, "первый, добавь колу") == first
+
+
+FAST = "закажи нам фри и чизбургеры каждому, нас 8"
+
+
+def test_each_guest_and_no_drinks():
+    text = "Привет, закажи на мою компанию из 8 человек фри и чизбургеров каждому, самовывоз. Оплачу наличными к 15:30, напитки не нужны"
+    assert left(text) == "Картофель×8, Чизбургер×8" == left(FAST)
+    for messages in (("плов на двоих, напитки не нужны", "да"), ("плов на двоих", "сусын керек емес", "да")):
+        answers, state = talk(*messages)
+        assert left(*messages) == "Плов×2" and menu.BY_ID.get(state.get("upsell"), {}).get("kind") != "drink"
+    assert not any(menu.BY_ID[i]["kind"] == "drink" for i, _ in talk("нас 12, бюджет 40000, без напитков")[1]["cart"])
+
+
+@pytest.mark.parametrize("text, cart", [
+    ("Подожди, двоим не нужны фри, а трое не будут есть бургеры", "Картофель×6, Чизбургер×5"), ("двоим не нужны фри", "Картофель×6, Чизбургер×8"),
+    ("один не будет чизбургер", "Картофель×8, Чизбургер×7"), ("екеуіне фри керек емес", "Картофель×6, Чизбургер×8"), ("екі адам фри жемейді", "Картофель×6, Чизбургер×8"),
+    ("двоим не надо ни фри, ни бургеров", "Картофель×6, Чизбургер×6"), ("фри нужно только шестерым", "Картофель×6, Чизбургер×8"), ("на 2 фри меньше", "Картофель×6, Чизбургер×8"),
+    ("половине не нужны фри", "Картофель×4, Чизбургер×8"), ("двоим не нужны фри, а чизбургеры не надо", "Картофель×6"), ("фри не надо", "Чизбургер×8"),
+    ("двоим вместо фри лепешку", "Картофель×6, Чизбургер×8, Лепешка×2"), ("двоим замени фри на лепешку", "Картофель×6, Чизбургер×8, Лепешка×2"),
+    ("замени фри на лепешку", "Лепешка×8, Чизбургер×8"), ("трое не будут пить", "Картофель×8, Чизбургер×8"), ("двоим не нужен плов", "Картофель×8, Чизбургер×8"),
+    ("двое не едят мясо", "Картофель×8, Чизбургер×6, Пиде×2"), ("трое не хотят фри, нас 8", "Картофель×5, Чизбургер×8"), ("убери 2 фри", "Картофель×6, Чизбургер×8"),
+])
+def test_only_some_guests_refuse(text, cart):
+    assert left(FAST, text) == cart
+
+
+def test_partial_refusal_total():
+    assert "21 090 ₸" in last(FAST, "двоим не нужны фри, а трое не будут есть бургеры").replace("\u00a0", " ")

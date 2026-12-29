@@ -109,7 +109,7 @@ def total(cart):
 def build_set(restaurant, want, shown=()):
     """Набор на want['people'] человек. Возвращает [[id, количество], ...] или None, если не уложиться."""
     people, budget = want.get("people") or 1, want.get("budget")
-    items = [m for m in menu.restaurant_items(restaurant) if allowed(m, want)]
+    items = [m for m in menu.restaurant_items(restaurant) if allowed(m, want) and m["kind"] not in want.get("no_kinds", [])]
     meals = [m for m in items if is_meal(m, want)]
     if want.get("cuisine") in ("dessert", "coffee"):
         words = {"десерт"} if want["cuisine"] == "dessert" else {"коф"}
@@ -257,7 +257,7 @@ def upsell(cart, want, cost=lambda total: total):
     items = [m for m in menu.restaurant_items(have[0]["restaurant"]) if allowed(m, want) and not m["mismatch"]]
     options = []
     for kind in ("drink", "dessert", "salad", "side"):
-        if kind in kinds:
+        if kind in kinds or kind in want.get("no_kinds", []):
             continue
         pool = sorted((m for m in items if m["kind"] == kind), key=lambda m: m["price_kzt"])
         if kind == "drink":

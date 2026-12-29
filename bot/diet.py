@@ -94,7 +94,7 @@ def check(item, product):
             right = min((p for p in (original.find(c, m.end()) for c in ",.;:!?—") if p >= 0), default=len(original))
             piece = original[left:right].strip()
             return "yes", piece if len(piece) <= 90 else original[max(left, m.start() - 40):m.end() + 40].split(" ", 1)[-1].rsplit(" ", 1)[0].strip()
-    return ("likely", "") if re.search(wide, item["text"]) or re.search(wide, menu.norm(item["category"])) else ("silent", "")
+    return ("likely", "") if any(re.search(wide, text) for text in menu.evidence(item, product)) else ("silent", "")
 
 
 def unknown(product):
