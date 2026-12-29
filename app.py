@@ -80,25 +80,33 @@ def meta_message():
     return "ok"
 
 
-def receive(reply):
-    """Достаёт сообщения гостей из запроса. У Meta и 360dialog формат одинаковый."""
-    data = request.get_json(silent=True) or {}
-logging.info("Webhook keys: %s", list(data.keys()))
 
-for entry in data.get("entry", []):
-    for change in entry.get("changes", []):
-        value = change.get("value", {})
-        logging.info(
-            "Messages: %s, Statuses: %s",
-            len(value.get("messages", [])),
-            len(value.get("statuses", []))
-        )
-    for entry in (request.get_json(silent=True) or {}).get("entry", []):
+def receive(reply):
+    data = request.get_json(silent=True) or {}
+    logging.warning("Webhook keys: %s", list(data.keys()))
+
+    for entry in data.get("entry", []):
         for change in entry.get("changes", []):
-            for message in change.get("value", {}).get("messages", []):
+            value = change.get("value", {})
+            messages = value.get("messages", [])
+            statuses = value.get("statuses", [])
+
+            logging.warning(
+                "Messages: %s, Statuses: %s",
+                len(messages), len(statuses)
+            )
+
+            for message in messages:
                 if storage.first_time(message["id"]):
-                    # Отвечаем в фоне: WhatsApp ждёт быстрый ответ 200
-                    threading.Thread(target=reply, args=(message,), daemon=True).start()
+                    logging.warning("New message received")
+                    threading.Thread(
+                        target=reply,
+                        args=(message,),
+                        daemon=True
+                    ).start()
+                else:
+                    logging.warning("Duplicate message")
+
 
 
 def meta_reply(message):
