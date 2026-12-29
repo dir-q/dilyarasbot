@@ -82,6 +82,17 @@ def meta_message():
 
 def receive(reply):
     """Достаёт сообщения гостей из запроса. У Meta и 360dialog формат одинаковый."""
+    data = request.get_json(silent=True) or {}
+logging.info("Webhook keys: %s", list(data.keys()))
+
+for entry in data.get("entry", []):
+    for change in entry.get("changes", []):
+        value = change.get("value", {})
+        logging.info(
+            "Messages: %s, Statuses: %s",
+            len(value.get("messages", [])),
+            len(value.get("statuses", []))
+        )
     for entry in (request.get_json(silent=True) or {}).get("entry", []):
         for change in entry.get("changes", []):
             for message in change.get("value", {}).get("messages", []):
